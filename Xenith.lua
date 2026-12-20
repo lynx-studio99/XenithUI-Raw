@@ -140,17 +140,19 @@ return Registry
 
 end)()
 local __xenithWorkspace=(function()
--- Section titles occupy the left margin of their own band. All other
--- content can span the sheet. Reflow never recreates a developer control.
+-- Pair consecutive groups of fields, preserving order within each column.
+-- Banners, paragraphs, custom render slots and ungrouped controls span the sheet.
 local xy=UDim2.fromOffset
 return function(env,entry,list,rows)
-    local full=entry.drawer and 414 or 856
-    local function position(r,x,y,width,lined)
+    local metrics=env.ui.tokens.size
+    local space=env.ui.tokens.space
+    local full=entry.drawer and metrics.inner or metrics.sheet
+    local column=(full-space.gutter)/2
+    local function position(r,x,y,width,narrow)
         local obj=r.row
         obj.Position=xy(x,y)
-        if r.fit then r.fit(width) end
+        if r.fit then r.fit(width,narrow) end
         obj.Size=xy(width,obj.Size.Y.Offset)
-        if r.line then r.line.Visible=lined end
         return y+obj.Size.Y.Offset
     end
     local busy=false
@@ -167,28 +169,48 @@ return function(env,entry,list,rows)
             if not r.hidden then table.insert(visible,r) end
             if r.place then table.insert(entry.banners,r) end
         end
-        local y,index,inBand,divided=0,0,false,false
-        for i,r in ipairs(visible) do
-            if r.kind=="Section" then
-                index+=1
-                if i>1 then y+=10 end
-                local nextRow=visible[i+1]
-                inBand=not entry.drawer and nextRow and nextRow.field
-                r.index.Text=string.format("%02d",index)
-                r.index.Visible=inBand or false
-                r.rule.Visible=i>1
-                r.heading.Position=xy(0,inBand and 23 or 7)
-                local bottom=position(r,0,y,inBand and 182 or full,false)
-                if not inBand then y=bottom end
-                divided=false
-            elseif r.field then
-                local x=inBand and 190 or 0
-                y=position(r,x,y,full-x,divided)
-                divided=true
+        local y,index,i=0,0,1
+        local function group(first)
+            local h=visible[first]
+            if not h or h.kind~="Section" then return end
+            local last=first
+            while visible[last+1] and visible[last+1].field do last+=1 end
+            return last
+        end
+        local function columnAt(first,last,x,narrow)
+            local top=y
+            local width=narrow and column or full
+            index+=1
+            local heading=visible[first]
+            heading.index.Text=string.format("%02d",index)
+            heading.index.Visible=not entry.drawer
+            for n=first,last do top=position(visible[n],x,top,width,narrow) end
+            return top
+        end
+        while i<=#visible do
+            local last=group(i)
+            if last then
+                if i>1 then y+=space.sectionGap end
+                local right=not entry.drawer and last>i and group(last+1)
+                if right and right>last+1 and math.abs((last-i)-(right-last-1))<=2 then
+                    local leftEnd=columnAt(i,last,0,true)
+                    y=math.max(leftEnd,columnAt(last+1,right,column+space.gutter,true))
+                    i=right+1
+                else
+                    y=columnAt(i,last,0,false)
+                    i=last+1
+                end
             else
-                inBand=false divided=false
-                y=position(r,0,y,full,false)+8
+                local r=visible[i]
+                y=position(r,0,y,full,false)+(r.field and 0 or space[2])
+                i+=1
             end
+        end
+        -- Leave enough scroll range for the final Settings link to align
+        -- its own heading with the top of the viewport.
+        local tail=env.ui.lastHeading
+        if entry.drawer and tail and tail.Parent==list and tail.Visible then
+            y=math.max(y,tail.Position.Y.Offset+list.Size.Y.Offset)
         end
         list.CanvasSize=xy(0,y)
         local limit=math.max(0,y-list.Size.Y.Offset)
@@ -235,8 +257,14 @@ function Banner.mount(env,r,handle,list,o,live,layout)
     local ui,box,label,icon=env.ui,env.box,env.label,env.icon
     local row,player=r.row,env.player
     local width=row.Size.X.Offset
-    local tint=box(row,"Rule",0,0,width,1,"39393e")
-    local function paint() tint.BackgroundColor3=o.AccentColor or rgb("39393e") end
+    local tint=box(row,"Rule",0,0,width,1)
+    local function paint()
+        tint.BackgroundTransparency=0
+        if o.AccentColor then
+            ui.unbind(tint,"BackgroundColor3")
+            tint.BackgroundColor3=o.AccentColor
+        else ui.ink(tint,"BackgroundColor3","line") end
+    end
     paint()
     local crop,wave,motion,timer,release
     local plate,image,initial,title,subtitle,description,user,clock,status,slot
@@ -262,10 +290,10 @@ function Banner.mount(env,r,handle,list,o,live,layout)
             return
         end
         if not plate then
-            plate=box(row,"Portrait",width-32,y,32,32,"36363a",16,3,"CanvasGroup")
+            plate=box(row,"Portrait",width-32,y,32,32,4,16,3,"CanvasGroup")
             image=box(plate,"Avatar",0,0,32,32,nil,nil,2,"ImageLabel")
             image.ScaleType=Enum.ScaleType.Crop
-            initial=label(plate,"",0,0,32,32,13,"eeeeef",bold,Enum.TextXAlignment.Center)
+            initial=label(plate,"",0,0,32,32,13,"primary",bold,Enum.TextXAlignment.Center)
             image:GetPropertyChangedSignal("IsLoaded"):Connect(function()
                 if live() and image then ready() end
             end)
@@ -274,7 +302,7 @@ function Banner.mount(env,r,handle,list,o,live,layout)
         r.refreshAvatar()
     end
     local function meta(s)
-        return label(row,s,0,0,170,17,12,"aaaab1",medium,Enum.TextXAlignment.Right)
+        return label(row,s,0,0,170,17,12,"muted",medium,Enum.TextXAlignment.Right)
     end
     if o.SessionTime then clock=meta("") clock.Name="Session duration" end
     if o.ConnectionStatus then status=meta("Connected") end
@@ -290,7 +318,7 @@ function Banner.mount(env,r,handle,list,o,live,layout)
         end
         node=node or label(row,s,x,y,w,h,size,color,weight)
         node.Name=key node.Text=s node.Position=xy(x,y) node.Size=xy(w,h)
-        node.TextSize=size node.TextColor3=rgb(color)
+        node.TextSize=size ui.ink(node,"TextColor3",color)
         node.FontFace=Font.new(env.font,weight)
         return node
     end
@@ -305,11 +333,11 @@ function Banner.mount(env,r,handle,list,o,live,layout)
         local center=math.floor((height-extra)/2)
         local y=center-math.floor(left/2)
         avatar(center-16)
-        title=text(title,"Title",o.Title,0,y,w,24,18,"eeeeef",bold)
+        title=text(title,"Title",o.Title,0,y,w,24,18,"primary",bold)
         if title then y+=24 end
-        subtitle=text(subtitle,"Subtitle",o.Subtitle,0,y,w,19,13,"c2c2c8",medium)
+        subtitle=text(subtitle,"Subtitle",o.Subtitle,0,y,w,19,13,"secondary",medium)
         if subtitle then y+=19 end
-        description=text(description,"Description",o.Description,0,y,w,18,12,"aaaab1",Enum.FontWeight.Regular)
+        description=text(description,"Description",o.Description,0,y,w,18,12,"muted",Enum.FontWeight.Regular)
         y=center-math.floor(17*n/2)
         if user then user.Position=xy(metaX,y) y+=17 end
         if status then status.Position=xy(metaX,y) y+=17 end
@@ -319,7 +347,7 @@ function Banner.mount(env,r,handle,list,o,live,layout)
         if o.Wave and not crop then
             crop=box(row,"Sweep",0,0,width,1)
             crop.ClipsDescendants=true
-            wave=box(crop,"wave",0,0,60,1,"ababaf")
+            wave=box(crop,"wave",0,0,60,1,"accent")
         end
         if crop then crop.Visible=o.Wave crop.Position=xy(0,height-1) end
     end
@@ -446,6 +474,7 @@ end
 
 return function(env,entry,tabApi,list,widgets)
     local ui,box,label,button,icon=env.ui,env.box,env.label,env.button,env.icon
+    local metrics,typography=ui.tokens.size,ui.tokens.type
     local state,defs,bindings,callbacks=ui.state,env.defs,env.bindings,env.callbacks
     local rows={}
     entry.rows=rows
@@ -500,11 +529,13 @@ return function(env,entry,tabApi,list,widgets)
         ui.serial+=1
         local id=ui.serial
         r.id=id r.order=o.Order or id
-        local h=simple[k] or (r[3]~="" and 54 or 42)
+        local h=simple[k] or (r[3]~="" and metrics.rowDetail or metrics.row)
         r.field=not simple[k]
         r.wide=not entry.drawer
+        r.preview=entry.drawer and key=="Theme" and k=="Dropdown" and #r[5]==3
+        if r.preview then h=metrics.theme end
         if k=="Container" then h=math.clamp(tonumber(o.Height) or h,24,320) end
-        local width=entry.drawer and 414 or 856
+        local width=entry.drawer and metrics.inner or metrics.sheet
         local row=box(list,name,0,0,width,h,nil,6,2)
         r.row=row widgets[id]=row
         table.insert(rows,r)
@@ -515,7 +546,7 @@ return function(env,entry,tabApi,list,widgets)
         local function content()
             if not description then return end
             description.Text=r[3] description.Visible=r[3]~=""
-            h=description.Visible and 54 or 42
+            h=r.preview and metrics.theme or (description.Visible and metrics.rowDetail or metrics.row)
             row.Size=xy(row.Size.X.Offset,h)
             textNode.Position=xy(textNode.Position.X.Offset,description.Visible and 8 or 11)
         end
@@ -538,21 +569,30 @@ return function(env,entry,tabApi,list,widgets)
                 elseif not ok then warn("[Xenith] "..name.." render failed: "..tostring(release)) end
             end
         elseif k=="Divider" then
-            local line=box(row,"Line",0,7,width,1,"343438")
+            local line=box(row,"Line",0,7,width,1,"line")
             function r.fit(w) line.Size=xy(w,1) end
         elseif k=="Section" or k=="Label" then
-            textNode=label(row,name,0,0,width,22,k=="Section" and 16 or 14,"eff8f7",Enum.FontWeight.SemiBold)
+            textNode=label(row,name,0,0,width,22,k=="Section" and typography.section or typography.control,
+                "primary",Enum.FontWeight.SemiBold)
             if k=="Section" then
-                r.index=env.skin.accent(label(row,"",0,5,55,16,12,nil,medium),"TextColor3")
+                r.index=label(row,"",4,0,24,26,typography.meta,"accent",medium)
                 r.heading=textNode
-                r.rule=env.skin.rule(row,0,-3,width,.76)
+                r.rule=env.skin.rule(row,4,36,width-8,.85)
             else textNode.Position=xy(0,7) end
             function r.fit(w)
-                textNode.Size=xy(w,22)
-                if k=="Section" then row.Size=xy(w,r.index.Visible and 46 or h) end
+                local inset=k=="Section" and (entry.drawer and 4 or 32) or 0
+                textNode.Size=xy(w-inset,22)
+                if k=="Section" then
+                    local y=entry.drawer and 3 or 2
+                    textNode.Position=xy(inset,y)
+                    textNode.TextSize=entry.drawer and typography.control or typography.section
+                    r.rule.Visible=not entry.drawer
+                    r.rule.Size=xy(w-12,1)
+                    row.Size=xy(w,entry.drawer and 31 or metrics.section)
+                end
             end
         elseif k=="Paragraph" then
-            textNode=label(row,o.Text or name,0,4,width,0,13,"bcbcc2")
+            textNode=label(row,o.Text or name,0,4,width,0,13,"secondary")
             textNode.TextWrapped=true textNode.TextTruncate=Enum.TextTruncate.None
             textNode.AutomaticSize=Enum.AutomaticSize.Y
             local function reflow()
@@ -563,19 +603,22 @@ return function(env,entry,tabApi,list,widgets)
             textNode:GetPropertyChangedSignal("TextBounds"):Connect(reflow)
             reflow()
         else
-            local glyph=icon(row,o.Icon or marks[k],4,0,17,17,"a8c5c6")
+            local glyph=icon(row,o.Icon or marks[k],4,0,17,17,"muted")
             local x=glyph.Visible and 34 or 4
-            if not o.HideDivider then r.line=env.skin.rule(row,0,0,width,.89) end
-            textNode=label(row,name,x,16,220,21,15,"eef5f5",medium)
-            description=label(row,"",x,29,220,17,12,"a7bdc1")
+            textNode=label(row,name,x,16,220,21,typography.control,"primary",medium)
+            description=label(row,"",x,29,220,17,typography.meta,"muted")
             content()
+            if r.preview then glyph.Visible=false textNode.Visible=false end
             local field,chevron
             if k=="Button" then
                 field=button(row,"Activate",0,0,width,53,function()
-                    if live() and not r.disabled then env.play("press") ui.invoke(r.Name,r.callback) end
+                    if live() and not r.disabled then
+                        if not o._quiet then env.play("press") end
+                        ui.invoke(r.Name,r.callback)
+                    end
                 end)
                 field.ZIndex=5
-                chevron=icon(field,"chevron-right",width-32,18,16,16,"bdbdc3")
+                chevron=icon(field,"chevron-right",width-32,18,16,16,"secondary")
                 if not chevron.Visible then chevron=label(field,"›",width-32,18,16,16,17) end
             else
                 local first=#bindings[key]+1
@@ -583,23 +626,31 @@ return function(env,entry,tabApi,list,widgets)
                 env.render(field,r,k,o)
                 for i=first,#bindings[key] do table.insert(r.bindings,bindings[key][i]) end
             end
-            local reserve=({Toggle=64,Checkbox=52,ColorPicker=84,Button=50,Keybind=126,Dropdown=r.wide and 302 or 162,MultiSelect=r.wide and 302 or 162,
-                Slider=r.wide and 302 or 186,ProgressBar=r.wide and 302 or 186})[k] or 186
-            function r.fit(w)
-                if r.line then r.line.Size=xy(w,1) end
-                glyph.Position=xy(4,math.floor((h-17)/2))
-                textNode.Size=xy(w-x-reserve,21)
-                description.Size=xy(w-x-reserve,17)
+            local reserve=({Toggle=64,Checkbox=52,ColorPicker=84,Button=50,Keybind=126,
+                Dropdown=r.wide and 278 or 158,MultiSelect=r.wide and 278 or 158,
+                Slider=r.wide and 240 or 182,ProgressBar=r.wide and 240 or 182})[k] or 186
+            function r.fit(w,column)
+                local height=column and math.max(h,metrics.columnRow) or h
+                -- Keep large controls on a second line when a narrow column
+                -- cannot give the developer's caption enough room.
+                local stack=column and reserve>180 and (utf8.len(r.Name) or #r.Name)*8>w-x-reserve
+                if stack then height+=28 end
+                row.Size=xy(w,height)
+                local mid=math.floor((height-(stack and 34 or 0))/2)
+                glyph.Position=xy(4,mid-8)
+                textNode.Size=xy(w-x-(stack and 8 or reserve),21)
+                description.Size=xy(w-x-(stack and 8 or reserve),17)
+                textNode.Position=xy(x,mid-(description.Visible and 19 or 11))
+                description.Position=xy(x,mid+1)
                 if chevron then
-                    field.Size=xy(w,h) chevron.Position=xy(w-24,math.floor((h-16)/2))
-                else field.Position=xy(w-168,math.floor((h-52)/2)) end
+                    field.Size=xy(w,height) chevron.Position=xy(w-24,mid-8)
+                else field.Position=xy(w-168,stack and height-48 or mid-26) end
             end
         end
         if o.Tooltip and o.Tooltip~="" then env.tip(row,o.Tooltip) end
         local function enable()
             row.Interactable=not r.disabled
-            if textNode then textNode.TextTransparency=r.disabled and .55 or 0 end
-            if description then description.TextTransparency=r.disabled and .55 or 0 end
+            ui.disable(row,r.disabled)
         end
         enable()
         function control:GetValue()
@@ -611,6 +662,7 @@ return function(env,entry,tabApi,list,widgets)
             if not live() or type(value)~="string" then return false end
             if textNode then textNode.Text=value end
             row.Name=value r.Name=value
+            if r.field then layout() end
             if r.command then ui.commands[r.command].name=value end
             return true
         end
@@ -655,6 +707,7 @@ return function(env,entry,tabApi,list,widgets)
             r[4]=fit(r[4]) r[5]=values
             local result=control:SetValue(fit(state[key]),opts)
             for _,fn in ipairs(r.bindings) do fn(state[key],false) end
+            if r.disabled then ui.disable(row,false) ui.disable(row,true) end
             return result
         end
         if k=="Dropdown" or k=="MultiSelect" then
@@ -725,13 +778,22 @@ local __xenithSystem=(function()
 -- Xenith [v1.0] · shared defaults and storage boundary
 local System={}
 System.tokens={
-    space={4,8,12,16,20,26}, radius={panel=24,menu=18,control=9},
-    type={brand=21,heading=28,section=16,nav=14,control=14,body=12,meta=11,hero=25},
-    motion={hover=.12,press=.085,content=.21,drawer=.2,sidebar=.24,menu=.18,notice=.27,opening=.48},
+    space={4,8,12,16,20,26,margin=32,gutter=48,sectionGap=14},
+    radius={panel=16,menu=12,control=7,field=6,track=3},
+    size={width=920,height=568,header=66,footer=44,sheet=856,drawer=448,inner=414,
+        row=46,rowDetail=58,columnRow=72,section=42,theme=84,tab=38,dockWidth=100,dockHeight=44},
+    type={brand=21,heading=23,section=17,nav=14,control=14,body=13,meta=12,hero=22},
+    motion={hover=.14,press=.10,content=.22,drawer=.23,sidebar=.24,menu=.18,notice=.23,opening=.44,
+        toggle=.17,focus=.13,tab=.21,release=.18,collapse=.16},
     opacity={main=.22,head=.12,side=.12,hero=.12,group=.10,control=.06,dock=.08,menu=.01,tip=.01,toast=.03,modal=.01},
-    semantic={info="c7ebe7",success="93eed5",warning="ffc477",error="ff9096"},
-    accent={Graphite="92efd5",Midnight="b3caff",Slate="efe0cf"},
-    ink={primary="f5f7fc",secondary="bac7d9",muted="9cadc4"},
+    semantic={info="d0d6df",success="96dec3",warning="ffca83",error="ff979b"},
+    accent={Graphite="ffbc86",Midnight="adbaff",Slate="a4d9f6"},
+    ink={primary="f7f6f4",secondary="c6c6c9",muted="a2a3ab"},
+    material={
+        Graphite={text="f6f5f2",sub="c8c8cb",muted="a2a3aa",dock="242426",shade="070708"},
+        Midnight={text="f0f3ff",sub="c0cae2",muted="99a8c7",dock="202336",shade="040713"},
+        Slate={text="f0f7fb",sub="c5d4df",muted="a6b8c9",dock="242934",shade="080e16"},
+    },
     shadow=.25,reflection=.82,
 }
 local memory={}
@@ -755,7 +817,7 @@ function System.prepare(options,config)
         ["Reduce motion"]=anim.ReduceMotion==true,["Toggle interface"]=key(options.Keybind or options.Hotkey,"Insert"),
         ["Palette key"]=key(options.PaletteKey,"K"),["Dock snapping"]=options.Snap==true,
         ["Remember positions"]=options.RememberPositions==true,["Animate wave"]=anim.Wave~=false,
-        ["Background transparency"]=math.round(number(options.Transparency,.06,0,.40)*100),
+        ["Background transparency"]=math.round(number(options.Transparency,.03,0,.40)*100),
         ["Solid surfaces"]=options.Solid==true,["Interface scale"]=math.round(number(options.Scale,1,.75,1.25)*100),
         ["Recent actions"]=options.Recent==true,Notifications=options.Notifications~=false,
         Theme=config.themes[options.Theme] and options.Theme or "Graphite"
@@ -817,6 +879,130 @@ end
 return System
 
 end)()
+local __xenithTheme=(function()
+-- Window-local paint registry. Keep a strong reference until Destroying.
+-- A parented Roblox instance can outlive a weak Luau wrapper.
+local rgb=Color3.fromHex
+return function(ui,config,tween,cancel)
+    local tokens,state=ui.tokens,ui.state
+    local paints,disabled={},{}
+    local colors
+    function ui.paletteFor(name)
+        local base=config.themes[name]
+        local spec=tokens.material[name] or tokens.ink
+        local accent=rgb(tokens.accent[name] or tokens.ink.primary)
+        local text=rgb(spec.text or spec.primary)
+        local sub=rgb(spec.sub or spec.secondary)
+        local muted=rgb(spec.muted)
+        local shade=rgb(spec.shade or "060608")
+        local dock=rgb(spec.dock or "232326")
+        local c={primary=text,secondary=sub,muted=muted,shadow=shade,accent=accent,
+            dock=dock,dockLight=dock:Lerp(text,.055),dockPress=dock:Lerp(shade,.30)}
+        for i=1,4 do c[i]=rgb(base[i]) end
+        c.rail=c[4]:Lerp(sub,.21)
+        c.line=c[1]:Lerp(sub,.19)
+        c.hover=c[1]:Lerp(accent,.30)
+        c.onAccent=accent.R*.299+accent.G*.587+accent.B*.114>.55 and shade or text
+        c.selected=c[1]:Lerp(accent,.15)
+        c.well=c[1]:Lerp(shade,.42)
+        c.sheen=rgb("ffffff"):Lerp(text,.24)
+        c.falloff=rgb("ffffff"):Lerp(sub,.48)
+        c.dockFalloff=c.falloff:Lerp(shade,.44)
+        for k,hex in pairs(tokens.semantic) do c[k]=rgb(hex):Lerp(accent,k=="info" and .88 or .08) end
+        return c
+    end
+    colors=ui.paletteFor(state.Theme)
+    function ui.color(key)
+        local c=colors[key]
+        if not c then error("Unknown theme role "..tostring(key)) end
+        return c
+    end
+    function ui.accent() return colors.accent end
+    function ui.alpha(role)
+        if state["Solid surfaces"] then return 0 end
+        return tokens.opacity[role]*(state["Background transparency"]/22)
+    end
+    local function record(obj)
+        local rec=paints[obj]
+        if not rec then
+            rec={props={}}
+            if next(disabled) then
+                local ancestor=obj.Parent
+                while ancestor do
+                    if disabled[ancestor] then rec.dim=true break end
+                    ancestor=ancestor.Parent
+                end
+            end
+            paints[obj]=rec
+            obj.Destroying:Connect(function()
+                paints[obj]=nil disabled[obj]=nil
+            end)
+        end
+        return rec
+    end
+    local function value(rec,key)
+        local ink=ui.color(key)
+        return rec.dim and ink:Lerp(colors[1],.52) or ink
+    end
+    function ui.ink(obj,prop,key,seconds)
+        local rec=record(obj)
+        rec.props[prop]=key
+        local color=value(rec,key)
+        if seconds then tween(obj,prop,seconds,{[prop]=color})
+        else cancel(obj,prop) obj[prop]=color end
+        return obj
+    end
+    function ui.unbind(obj,prop)
+        if paints[obj] then paints[obj].props[prop]=nil end
+        cancel(obj,prop)
+    end
+    function ui.gradient(gradient,high,low)
+        record(gradient).ramp={high,low}
+        gradient.Color=ColorSequence.new(ui.color(high),ui.color(low))
+        return gradient
+    end
+    function ui.surface(obj,role,key)
+        local image=obj:IsA("ImageLabel")
+        local rec=record(obj)
+        rec.role=role or "control"
+        rec.opacity=image and "ImageTransparency" or "BackgroundTransparency"
+        obj[rec.opacity]=ui.alpha(rec.role)
+        return ui.ink(obj,image and "ImageColor3" or "BackgroundColor3",key or 4)
+    end
+    local function render(obj,rec,full)
+        if rec.role then
+            cancel(obj,"tint")
+            obj[rec.opacity]=ui.alpha(rec.role)
+        end
+        if not full then return end
+        for prop,key in pairs(rec.props) do
+            cancel(obj,prop)
+            obj[prop]=value(rec,key)
+        end
+        if rec.ramp then obj.Color=ColorSequence.new(ui.color(rec.ramp[1]),ui.color(rec.ramp[2])) end
+    end
+    function ui.disable(row,on)
+        if on==(disabled[row]==true) then return end
+        record(row)
+        disabled[row]=on or nil
+        for _,node in ipairs(row:GetDescendants()) do
+            local rec=paints[node]
+            if rec then rec.dim=on render(node,rec,true) end
+        end
+    end
+    function ui.repaint(full)
+        if full then colors=ui.paletteFor(state.Theme) end
+        for obj,rec in pairs(paints) do
+            if obj.Parent then render(obj,rec,full) else paints[obj]=nil end
+        end
+        if ui.finish then ui.finish() end
+    end
+    function ui.releaseTheme()
+        table.clear(paints) table.clear(disabled)
+    end
+end
+
+end)()
 local __xenithPalette=(function()
 -- Xenith [v1.0] · local command index
 return function(ui,api,env)
@@ -861,6 +1047,7 @@ return function(ui,api,env)
             table.insert(ui.recent,1,c.id)
             if #ui.recent>6 then table.remove(ui.recent) end
         end
+        if c.id:sub(1,8)=="command:" then env.play("confirm") end
         ui.invoke(c.name,c.action,api)
     end
     local function highlight(index)
@@ -873,7 +1060,7 @@ return function(ui,api,env)
                 m.bar.Visible=active
                 m.enter.Visible=active
                 m.category.Visible=not active
-                env.tween(m.node,"focus",.1,{BackgroundTransparency=active and .81 or 1})
+                env.tween(m.node,"focus",.1,{BackgroundTransparency=active and .88 or 1})
             end
         end
         local y=(cursor-1)*38
@@ -884,7 +1071,7 @@ return function(ui,api,env)
         local q=search.Text:lower()
         if list then env.stop(list) list:Destroy() end
         list=env.box(panel,"Results",10,64,484,228,nil,nil,3,"ScrollingFrame")
-        list.ScrollBarThickness=3 list.ScrollBarImageColor3=Color3.fromHex("6b9293")
+        list.ScrollBarThickness=3
         matches={}
         for id,c in pairs(ui.commands) do
             local name=c.name:lower()
@@ -906,19 +1093,19 @@ return function(ui,api,env)
         line.Position=UDim2.fromOffset(0,height+70)
         help.Position=UDim2.fromOffset(0,height+70)
         list.CanvasSize=UDim2.fromOffset(0,38*#matches)
-        if #matches==0 then env.label(list,"No matching commands",12,12,350,32,14,"ccd5e2") end
+        if #matches==0 then env.label(list,"No matching commands",12,12,350,32,14,"secondary") end
         for i,m in ipairs(matches) do
             local c=m.cmd
-            local row=env.button(list,c.name,0,(i-1)*38,ui.favorites and 415 or 472,36,function() run(c) end,nil,"48484e",10)
+            local row=env.button(list,c.name,0,(i-1)*38,ui.favorites and 415 or 472,36,function() run(c) end,nil,"accent",10)
             skin.accent(row) row.BackgroundTransparency=1
-            m.bar=skin.accent(env.box(row,"Selected",3,8,3,20,"ffffff",2,2))
+            m.bar=skin.accent(env.box(row,"Selected",3,8,3,20,"accent",2,2))
             m.node=row
             row.MouseEnter:Connect(function() if m.node.Parent then highlight(i) end end)
-            local mark=env.icon(row,c.icon or "search",14,9,18,18,"cae4e4")
+            local mark=env.icon(row,c.icon or "search",14,9,18,18,"secondary")
             env.label(row,c.name,mark.Visible and 42 or 16,0,246,36,14,nil,Enum.FontWeight.Medium)
             local cat=table.find(ui.recent,c.id) and q=="" and "Recent" or c.category
             local right=row.Size.X.Offset-14
-            m.category=env.label(row,cat,right-107,0,107,36,12,"afc9cb",nil,Enum.TextXAlignment.Right)
+            m.category=env.label(row,cat,right-107,0,107,36,12,"muted",nil,Enum.TextXAlignment.Right)
             m.enter=skin.accent(env.label(row,"Enter",right-60,0,60,36,12,nil,Enum.FontWeight.Medium,Enum.TextXAlignment.Right),"TextColor3")
             if ui.favorites then
                 local pin=env.button(list,"Favorite",423,(i-1)*38,52,36,function()
@@ -926,7 +1113,7 @@ return function(ui,api,env)
                     results()
                     search:CaptureFocus()
                 end)
-                env.label(pin,ui.pins[c.id] and "Unpin" or "Pin",0,0,52,36,12,ui.pins[c.id] and "cefff6" or "a6bbbf",nil,Enum.TextXAlignment.Center)
+                env.label(pin,ui.pins[c.id] and "Unpin" or "Pin",0,0,52,36,12,ui.pins[c.id] and "accent" or "muted",nil,Enum.TextXAlignment.Center)
             end
         end
         highlight(1)
@@ -941,26 +1128,25 @@ return function(ui,api,env)
     function api:OpenPalette()
         if not env.ready() or not ui.palette then return false end
         if panel and panel.Parent then search:CaptureFocus() return true end
-        env.play("press")
+        env.play("palette")
         panel=env.pop("Command palette",208,105,504,332,true)
-        local lens=env.icon(panel,"search",20,19,20,20,"c1efdf")
+        local lens=env.icon(panel,"search",20,19,20,20,"accent")
         search=env.box(panel,"Query",52,10,384,38,nil,nil,4,"TextBox")
         if not lens.Visible then search.Position=UDim2.fromOffset(20,10) search.Size=UDim2.fromOffset(416,38) end
         search.Text="" search.ClearTextOnFocus=false search.PlaceholderText="Search pages, controls and actions"
-        search.PlaceholderColor3=Color3.fromHex("adc6c9") search.TextColor3=Color3.fromHex("f1f1f2")
+        ui.ink(search,"PlaceholderColor3","muted") ui.ink(search,"TextColor3","primary")
         search.TextXAlignment=Enum.TextXAlignment.Left search.TextSize=17
         search.FontFace=Font.new(env.font) search.ClipsDescendants=true
-        local done=env.button(panel,"Close palette",445,15,44,28,env.close,nil,"324f53",8)
+        local done=env.button(panel,"Close palette",445,15,44,28,env.close,nil,4,ui.tokens.radius.field)
         skin.inset(done,true)
-        env.label(done,"Esc",0,0,44,28,12,"eeeeef",nil,Enum.TextXAlignment.Center)
+        env.label(done,"Esc",0,0,44,28,12,"secondary",nil,Enum.TextXAlignment.Center)
         skin.rule(panel,17,57,470,.76)
         line=skin.rule(panel,0,298,504,.83)
         help=env.box(panel,"Shortcuts",0,298,504,34,nil,nil,4)
         local function hint(x,key,w,description)
-            local keycap=env.box(help,"Key",x,7,w,20,"162a30",5)
-            skin.edge(keycap,.8)
-            env.label(keycap,key,0,0,w,20,11,"e0f2f4",Enum.FontWeight.Medium,Enum.TextXAlignment.Center)
-            env.label(help,description,x+w+8,0,80,34,12,"bdd3d6")
+            local keycap=env.box(help,"Key",x,7,w,20,"well",5)
+            env.label(keycap,key,0,0,w,20,11,"secondary",Enum.FontWeight.Medium,Enum.TextXAlignment.Center)
+            env.label(help,description,x+w+8,0,80,34,12,"secondary")
         end
         hint(18,"↑  ↓",37,"Navigate")
         hint(134,"Enter",42,"Select")
@@ -977,7 +1163,7 @@ end
 end)()
 local __xenithSettings=(function()
 -- Xenith [v1.0] · optional contextual settings inspector
-return function(api,ui,notify,play,delayTask)
+return function(api,ui,notify,play,delayTask,env)
     function api:ResetPreferences()
         if not self.Gui.Parent then return false end
         for k,v in pairs(ui.defaults) do
@@ -986,12 +1172,15 @@ return function(api,ui,notify,play,delayTask)
         self:SetTheme(ui.defaults.Theme)
         return true
     end
-    function api:TestSound()
+    function api:TestSound(key)
         if not self.Gui.Parent then return false,"Closed" end
-        if not ui.state["Interface sounds"] or ui.state.Volume==0 or ui.state["Interaction volume"]==0 then
+        key=key or "press"
+        local category=ui.cueBus[key]
+        if not category then return false,"Audio unavailable" end
+        if not ui.state["Interface sounds"] or ui.state.Volume==0 or ui.state[category]==0 then
             return false,"Muted"
         end
-        local cue=play("press",true)
+        local cue=play(key,true)
         if not cue then return false,"Audio unavailable" end
         return true,cue
     end
@@ -1008,7 +1197,23 @@ return function(api,ui,notify,play,delayTask)
         local function bind(k,desc)
             tab:CreateKeybind({Name=k,Icon="keyboard",Description=desc,Default=ui.defaults[k]})
         end
-        tab:CreateSection("Appearance")
+        local sections={}
+        local list=ui.inspectorList
+        local function section(name)
+            local heading=tab:CreateSection(name)
+            if name=="Preferences" then ui.lastHeading=heading.Instance end
+            local x=17+#sections*104
+            local button=env.button(list.Parent,name,x,51,102,29,function()
+                if not heading.Instance.Parent then return end
+                local y=math.clamp(heading.Instance.Position.Y.Offset,0,math.max(0,list.CanvasSize.Y.Offset-list.Size.Y.Offset))
+                env.tween(list,"scroll",ui.tokens.motion.content,{CanvasPosition=Vector2.new(0,y)})
+                play("tab")
+            end,nil,"selected",ui.tokens.radius.field)
+            local caption=env.label(button,name,0,0,102,29,ui.tokens.type.body,"secondary",
+                Enum.FontWeight.Medium,Enum.TextXAlignment.Center)
+            table.insert(sections,{heading.Instance,button,caption})
+        end
+        section("Appearance")
         tab:CreateDropdown({Name="Theme",Icon="moon",Default=ui.defaults.Theme,Options=ui.themes})
         slider("Background transparency","eye",0,40)
         toggle("Solid surfaces","box","Keep your transparency setting for later.")
@@ -1017,35 +1222,76 @@ return function(api,ui,notify,play,delayTask)
         end})
         slider("Interface scale","monitor",75,125)
         tab:CreateSection("Motion")
-        toggle("Reduce motion","focus","Skip the reveal and shorten transitions.")
-        toggle("Animate wave","activity","Animate optional section indicators.")
-        tab:CreateSection("Audio")
+        toggle("Reduce motion","focus","Skip animated transitions.")
+        toggle("Animate wave","activity","Animate optional banner indicators.")
+        section("Audio")
         toggle("Interface sounds","volume-2","Enable sound feedback.")
         slider("Volume","audio-lines")
-        local test
-        test=tab:CreateButton({Name="Test sound",Icon="play",Callback=function()
-            local ok,sound=api:TestSound()
-            if not ok then test:Set(sound=="Muted" and "Test sound · Muted" or "Test sound · Unavailable") return end
-            test:Set("Test sound · Checking")
-            delayTask(.047,function()
-                if not sound.Parent then return end
-                test:Set(sound.IsLoaded and sound.IsPlaying and sound.TimePosition>0 and "Test sound · Playing" or "Test sound · Unconfirmed")
-            end)
+        tab:CreateButton({Name="Test sound",Icon="play",_quiet=true,Callback=function()
+            local panel=env.pop("Sound previews",485,154,422,358,true)
+            env.label(panel,"Test sound",18,8,260,32,16,nil,Enum.FontWeight.SemiBold)
+            local done=env.button(panel,"Done",349,10,58,28,env.close)
+            env.label(done,"Done",0,0,58,28,13,"accent",Enum.FontWeight.Medium,Enum.TextXAlignment.Center)
+            local scroll=env.box(panel,"Sounds",9,54,404,288,nil,nil,3,"ScrollingFrame")
+            scroll.ScrollBarThickness=3
+            local choices={{"open","Opening"},{"close","Closing"},{"min","Minimize"},{"restore","Restore"},
+                {"press","Button"},{"on","Toggle on"},{"off","Toggle off"},{"tab","Switch tab"},
+                {"dropdown","Open dropdown"},{"select","Select option"},{"palette","Command palette"},
+                {"notice","Notification"},{"error","Error"},{"confirm","Confirmation"},
+                {"warning","Warning"},{"success","Success"},{"bind","Key binding"}}
+            scroll.CanvasSize=UDim2.fromOffset(0,#choices*36)
+            local serial=0
+            for i,pair in ipairs(choices) do
+                local status
+                local row=env.button(scroll,pair[1],0,(i-1)*36,396,35,function()
+                    serial+=1
+                    local ticket=serial
+                    local ok,sound=api:TestSound(pair[1])
+                    if not ok then status.Text=sound return end
+                    status.Text="Checking"
+                    local attempts=0
+                    local function sample()
+                        if not panel.Parent or not sound.Parent then return end
+                        if ticket~=serial then status.Text="Play" return end
+                        attempts+=1
+                        if sound.IsLoaded and sound.IsPlaying and sound.TimePosition>0 then
+                            status.Text="Played"
+                        elseif attempts<6 then delayTask(.035,sample)
+                        else status.Text="Unconfirmed" end
+                    end
+                    delayTask(.025,sample)
+                end)
+                env.label(row,pair[2],9,0,185,35,14)
+                status=env.label(row,"Play",259,0,128,35,12,"accent",Enum.FontWeight.Medium,Enum.TextXAlignment.Right)
+            end
         end})
         slider("Interaction volume","sliders-horizontal")
         slider("Window volume","monitor")
         slider("Alert volume","bell")
-        tab:CreateSection("Controls")
+        section("Controls")
         bind("Toggle interface","Minimize or restore the window.")
         if ui.palette then bind("Palette key","Hold Ctrl with this key to search.") end
         toggle("Dock snapping","move-3d","Snap near the edges of the screen.")
-        tab:CreateSection("Preferences")
-        toggle("Remember positions","panel-left","Keep the window and dock positions on remount.")
+        section("Preferences")
+        toggle("Remember positions","panel-left","Keep window and dock positions.")
         toggle("Notifications","bell","Show in-app updates.")
-        if ui.palette then toggle("Recent actions","clock-3","Keep the last six commands in this window.") end
+        if ui.palette then toggle("Recent actions","clock-3","Keep the last six commands.") end
         tab:CreateButton({Name="Reset preferences",Icon="rotate-ccw",Callback=function()
             api:ResetPreferences() notify("Preferences reset",{Type="success"})
         end})
+        local function mark()
+            local active=1
+            local limit=math.max(0,list.CanvasSize.Y.Offset-list.Size.Y.Offset)
+            for i,s in ipairs(sections) do
+                if math.min(limit,s[1].Position.Y.Offset)<=list.CanvasPosition.Y+1 then active=i end
+            end
+            for i,s in ipairs(sections) do
+                s[2].BackgroundTransparency=i==active and 0 or 1
+                ui.ink(s[3],"TextColor3",i==active and "accent" or "secondary")
+            end
+        end
+        list:GetPropertyChangedSignal("CanvasPosition"):Connect(mark)
+        mark()
         self.Settings=tab
         return tab
     end
@@ -1053,99 +1299,35 @@ end
 
 end)()
 local __xenithSurfaces=(function()
--- Layered surfaces built from native GUI primitives. No texture allocation.
-local xy,rgb=UDim2.fromOffset,Color3.fromHex
+-- Native surfaces share the window's material, focus and elevation roles.
 return function(make,box,ui)
     local surface={}
     function surface.edge(o,alpha,ink)
-        return make("UIStroke",o,{ApplyStrokeMode=Enum.ApplyStrokeMode.Border,Color=rgb(ink or "d8fffb"),
+        local stroke=make("UIStroke",o,{ApplyStrokeMode=Enum.ApplyStrokeMode.Border,
             Transparency=alpha or .84,Thickness=1})
+        return ui.ink(stroke,"Color",ink or "secondary")
     end
     function surface.light(o,top,bottom,angle)
-        return make("UIGradient",o,{Rotation=angle or 90,
-            Color=ColorSequence.new(rgb(top or "ffffff"),rgb(bottom or "bdc7ce"))})
-    end
-    -- A short soft highlight where the panel turns away from the light.
-    function surface.reflection(o,height,alpha,radius)
-        local light=box(o,"Reflection",0,0,0,height,"c8fff4",radius or 0,1)
-        light.Size=UDim2.new(1,0,0,height)
-        make("UIGradient",light,{Rotation=90,Transparency=NumberSequence.new({
-            NumberSequenceKeypoint.new(0,1-alpha),NumberSequenceKeypoint.new(.24,1-alpha*.35),
-            NumberSequenceKeypoint.new(1,1)})})
-        return light
+        return ui.gradient(make("UIGradient",o,{Rotation=angle or 90}),top or "sheen",bottom or "falloff")
     end
     function surface.rule(o,x,y,w,alpha)
-        local line=box(o,"Hairline",x,y,w,1,"cef5f1",nil,2)
+        local line=box(o,"Hairline",x,y,w,1,"secondary",nil,2)
         line.BackgroundTransparency=alpha or .87
         return line
     end
     function surface.inset(o,raised)
-        surface.edge(o,raised and .77 or .85)
-        surface.light(o,raised and "ffffff" or "c1c9cc",raised and "c6ced2" or "f7fcff")
+        surface.light(o,raised and "sheen" or "falloff",raised and "falloff" or "sheen")
         return o
     end
-    -- Shell and floating controls share the same upper reflection.
-    function surface.lip(o,radius)
-        local lip=box(o,"Lip",radius,0,1,1,"ffffff",1,2)
-        lip.Size=UDim2.new(1,-radius*2,0,1)
-        lip.BackgroundTransparency=.69
-        make("UIGradient",lip,{Transparency=NumberSequence.new({
-            NumberSequenceKeypoint.new(0,1),NumberSequenceKeypoint.new(.30,0),
-            NumberSequenceKeypoint.new(.79,.54),NumberSequenceKeypoint.new(1,1)})})
-    end
-    -- A low feathered shadow. The caller moves the carrier with its surface.
     function surface.shade(o,r)
-        for i,pad in ipairs({10,6,3,1}) do
-            local s=box(o,"Depth",-pad,5-pad,0,0,"020a0e",r+pad,1)
+        for i,pad in ipairs({11,7,4,2,1}) do
+            local s=box(o,"Depth",-pad,4-pad,0,0,"shadow",r+pad,1)
             s.Size=UDim2.new(1,2*pad,1,2*pad)
-            s.BackgroundTransparency=({.966,.94,.90,.86})[i]
+            s.BackgroundTransparency=({.97,.95,.925,.90,.87})[i]
         end
     end
-    -- Static accent fills follow a theme change even on an inactive page.
-    local colors=setmetatable({},{__mode="k"})
     function surface.accent(obj,property)
-        property=property or "BackgroundColor3"
-        obj[property]=ui.accent()
-        colors[obj]=property
-        return obj
-    end
-    function surface.update()
-        for obj,prop in pairs(colors) do
-            if obj.Parent then obj[prop]=ui.accent() else colors[obj]=nil end
-        end
-    end
-    function surface.console(nav,content,themed)
-        local tray=box(nav,"Console",0,0,400,54,nil,nil,2)
-        if not content then
-            make("UICorner",tray,{CornerRadius=UDim.new(0,27)})
-            themed(tray,"head",2)
-            surface.light(tray,"ffffff","899da5")
-            surface.edge(tray,.6) surface.lip(tray,24)
-            surface.reflection(tray,37,.19,21)
-            return tray
-        end
-        local strip=themed(box(tray,"Bridge",24,0,0,54,"ffffff"),"head",2)
-        strip.Size=UDim2.new(1,-48,0,54)
-        surface.light(strip,"ffffff","8d9aab")
-        for _,side in ipairs({false,true}) do
-            local function cap(name,y,z)
-                local image=box(tray,name,0,0,58,54,nil,nil,z,"ImageLabel")
-                image.Position=side and UDim2.new(1,-24,0,0) or xy(-34,0)
-                image.ImageContent=content
-                image.ImageRectOffset=Vector2.new(side and 706 or 644,y)
-                image.ImageRectSize=Vector2.new(58,54)
-                return image
-            end
-            local face=cap("Shoulder",104,1)
-            themed(face,"head",2)
-            surface.light(face,"ffffff","8d9aab")
-            local bevel=cap("Edge",161,3)
-            bevel.ImageTransparency=.55
-            surface.light(bevel,"dcfff9","57777d")
-        end
-        local edge=surface.rule(strip,0,0,1,.58)
-        edge.Size=UDim2.new(1,0,0,1)
-        return tray
+        return ui.ink(obj,property or "BackgroundColor3","accent")
     end
     return surface
 end
@@ -1264,24 +1446,6 @@ local function raster()
             px,py=x,104+y
         end
     end
-    -- Matched end caps for the bottom navigator. Sample the cubic at
-    -- subpixel spacing in an unused region of the shared sheet. The
-    -- antialiased edge occupies its own cell so it can catch the light.
-    for y=0,53 do
-        local t=(y+.5)/54
-        local a=cubic(0,.78,.22,1,t)
-        local boundary=55*(1-a)
-        local slope=55/54*3*(.78*(1-t)^2-1.12*(1-t)*t+.78*t^2)
-        for x=0,57 do
-            local dist=(x+.5-boundary)/math.sqrt(1+slope*slope)
-            local coverage=math.clamp(.5+dist,0,1)
-            local edge=math.clamp(1.1-math.abs(dist-.2),0,1)
-            for _,px in ipairs({644+x,763-x}) do
-                paint(px,104+y,white,coverage)
-                paint(px,161+y,white,edge)
-            end
-        end
-    end
     return pixels
 end
 -- A single feathered alpha boundary. The solid portion continues in a sibling Frame.
@@ -1320,6 +1484,8 @@ local cues={
     tab    ={"76353543802706", interaction,.15,1.00,.10},
     dropdown={"139800881181209",interaction,.13,.97,.10},
     select ={"138323438407619",interaction,.16,1.04,.10},
+    palette={"97861038165143", interaction,.14,1.13,.16},
+    confirm={"77117485112690", interaction,.17,1.00,.18},
     bind   ={"77117485112690", interaction,.15,1.08,.13},
     notice ={"105983221709653",alert,      .21,1.00,.26},
     success={"77117485112690", alert,      .21,1.00,.26},
@@ -1331,7 +1497,9 @@ local cues={
 
 return function(make,Config,service)
     local soundService=service("SoundService")
-    return function(settings,state,delayTask,cap,tween,stop)
+    return function(settings,state,delayTask,cap,tween,stop,ui)
+        ui.cueBus={}
+        for key,spec in pairs(cues) do ui.cueBus[key]=spec[2] end
         local function silent() end
         if not soundService or settings.DisablePlayback then return silent,silent end
         local ok,group=pcall(make,"SoundGroup",soundService,{Name="Xenith cues",Volume=state.Volume/100})
@@ -1476,7 +1644,11 @@ local function motionController(state,delayTask,cap)
     local function cancel(o,channel)
         local map=active[o]
         local t=map and map[channel]
-        if t then map[channel]=nil t:Cancel() end
+        if t then
+            map[channel]=nil
+            if not next(map) then active[o]=nil end
+            t:Cancel()
+        end
     end
     local function stop(root)
         for obj,map in pairs(active) do
@@ -1488,7 +1660,12 @@ local function motionController(state,delayTask,cap)
     end
     local function tween(o,channel,d,goal,style,done)
         cancel(o,channel)
-        if state["Reduce motion"] and channel~="timer" and channel~="pitch" and channel~="gain" then d=math.min(.075,d) end
+        if state["Reduce motion"] and channel~="timer" and channel~="pitch" and channel~="gain" then d=0 end
+        if d<=0 then
+            for property,value in pairs(goal) do o[property]=value end
+            if done then done() end
+            return
+        end
         local ok,t=pcall(function()
             if not cap.TweenService then return nil end
             return TS:Create(o,TweenInfo.new(d,style or Enum.EasingStyle.Quint,Enum.EasingDirection.Out),goal)
@@ -1545,7 +1722,8 @@ local __xenithCursor=(function()
 -- Preserve gameplay's cursor policy until the last visible window gives it back.
 return function(input,run)
     local owners={}
-    local saved,connection,bound
+    local saved,connection
+    local bindings={}
     local name="Xenith.Cursor."..tostring(owners)
     local function enforce()
         if not saved then return end
@@ -1558,17 +1736,29 @@ return function(input,run)
     local function acquire()
         saved={behavior=input.MouseBehavior,icon=input.MouseIconEnabled,delta=input.MouseDeltaSensitivity}
         enforce()
-        bound=run and pcall(function()
-            run:BindToRenderStep(name,Enum.RenderPriority.Camera.Value+1,enforce)
-        end)
-        if not bound and run and run.RenderStepped then
+        local function bind(suffix,offset)
+            local key=name..suffix
+            if run and pcall(function()
+                run:BindToRenderStep(key,Enum.RenderPriority.Camera.Value+offset,enforce)
+            end) then
+                table.insert(bindings,key)
+                return true
+            end
+            return false
+        end
+        -- Suppress pending mouse deltas before the camera samples input.
+        -- Restore the absolute pointer after first-person / Shift Lock updates.
+        if bind(".After",1) then
+            bind(".Before",-1)
+        elseif run and run.RenderStepped then
             connection=run.RenderStepped:Connect(enforce)
         end
     end
     local function release()
         local previous=saved
         saved=nil
-        if bound then run:UnbindFromRenderStep(name) bound=nil end
+        for _,key in ipairs(bindings) do pcall(function() run:UnbindFromRenderStep(key) end) end
+        table.clear(bindings)
         if connection then connection:Disconnect() connection=nil end
         if previous then
             input.MouseDeltaSensitivity=previous.delta
@@ -1585,8 +1775,8 @@ return function(input,run)
             button.Modal=true
         elseif owners[button] then
             owners[button]=nil
-            button.Modal=false
             if not next(owners) then release() end
+            button.Modal=false
         end
     end
 end
@@ -1615,6 +1805,7 @@ local Components=__xenithComponents
 local System=__xenithSystem
 local Palette=__xenithPalette
 local Settings=__xenithSettings
+local Theme=__xenithTheme
 local Surfaces=__xenithSurfaces
 local Config = {
     tokens=System.tokens,
@@ -1624,9 +1815,9 @@ local Config = {
     audio = {}, -- permitted SoundIds by cue name
 
     themes = {
-        Graphite = {"163335","20484b","204044","35595d"},
-        Midnight = {"151c2a","232e45","232e42","384966"},
-        Slate = {"242427","38373d","343338","514e53"},
+        Graphite = {"19191c","222225","2b2b30","37373d"},
+        Midnight = {"101629","171f38","212c4b","303d61"},
+        Slate = {"202a35","293541","344352","405163"},
     },
 }
 local function probe(fn)
@@ -1668,6 +1859,7 @@ end
 function Xenith:CreateWindow(options)
     options=options or {}
     local ui=System.prepare(options,Config)
+    local metrics,space,fontSize,motion,radius=ui.tokens.size,ui.tokens.space,ui.tokens.type,ui.tokens.motion,ui.tokens.radius
     local audio,animation,state=ui.audio,ui.animation,ui.state
     local tabs,lists={},{}
     local callbacks={}
@@ -1739,7 +1931,9 @@ function Xenith:CreateWindow(options)
     api.Changed=signal.Event
     if options.onChanged then signal.Event:Connect(function(...) ui.invoke("onChanged",options.onChanged,...) end) end
     local tween,stop,cancelTween=motionController(state,delayTask,cap)
-    local play,releaseAudio=audioController(audio,state,delayTask,cap,tween,stop)
+    Theme(ui,Config,tween,cancelTween)
+    local themed=ui.surface
+    local play,releaseAudio=audioController(audio,state,delayTask,cap,tween,stop,ui)
     local sheet,content
     local asset=options.Atlas or Config.atlas
     if asset=="" and not disabled.Images then
@@ -1773,14 +1967,17 @@ function Xenith:CreateWindow(options)
     end
     local function box(p,n,x,y,w,h,color,r,z,class)
         local o=make(class or "Frame",p,{Name=n,Position=xy(x,y),Size=xy(w,h),BorderSizePixel=0,
-            BackgroundTransparency=color and 0 or 1,BackgroundColor3=rgb(color or "ffffff"),ZIndex=z or 1})
+            BackgroundTransparency=color and 0 or 1,BackgroundColor3=white,ZIndex=z or 1})
+        if color then ui.ink(o,"BackgroundColor3",color) end
+        if class=="ScrollingFrame" then ui.ink(o,"ScrollBarImageColor3","rail") end
         return corner(o,r)
     end
     local function label(p,s,x,y,w,h,size,color,weight,alignment)
-        return make("TextLabel",p,{Name="Caption",Text=s,TextSize=size,Position=xy(x,y),Size=xy(w,h),
+        local o=make("TextLabel",p,{Name="Caption",Text=s,TextSize=size,Position=xy(x,y),Size=xy(w,h),
             BackgroundTransparency=1,TextXAlignment=alignment or Enum.TextXAlignment.Left,
-            TextColor3=rgb(color or "efeff1"),TextTruncate=Enum.TextTruncate.AtEnd,
+            TextTruncate=Enum.TextTruncate.AtEnd,
             FontFace=Font.new(Config.font,weight or Enum.FontWeight.Regular),ZIndex=3})
+        return ui.ink(o,"TextColor3",color or "primary")
     end
     -- The same uncropped asset travels from the header to the dock.
     local icons=options.Icons or {}
@@ -1792,12 +1989,12 @@ function Xenith:CreateWindow(options)
         if custom then o.Image=custom o.ScaleType=Enum.ScaleType.Fit return o end
         if not q or (not content and asset=="") then
             o.Visible=false
-            if n=="x" and p.Name=="Dismiss" then label(p,"Hide",0,0,30,30,10,"bcbcc2") end
+            if n=="x" and p.Name=="Dismiss" then label(p,"Hide",0,0,30,30,10,"secondary") end
             return o
         end
         o.ImageRectOffset=vec(q[1],q[2])
         o.ImageRectSize=vec(q[3],q[4])
-        o.ImageColor3=rgb(color or "ffffff")
+        ui.ink(o,"ImageColor3",color or "secondary")
         if content then o.ImageContent=content else o.Image=asset end
         return o
     end
@@ -1811,7 +2008,7 @@ function Xenith:CreateWindow(options)
     local win,dockPos,refresh,gesture
     local autoCenter=ui.win==nil
     local autoDock=ui.dock==nil
-    local dockSize=vec(100,44)
+    local dockSize=vec(metrics.dockWidth,metrics.dockHeight)
     local dockHalf=dockSize/2
     local dockFit=1
     local function clampPoint(pos,half)
@@ -1837,9 +2034,9 @@ function Xenith:CreateWindow(options)
 
     local shadow=box(stage,"Elevation",0,0,920,568,nil,nil,1,"CanvasGroup")
     shadow.Position=xy(-16,-16) shadow.Size=xy(952,600)
-    skin.shade(box(shadow,"Contour",16,16,920,568),24)
+    skin.shade(box(shadow,"Contour",16,16,metrics.width,metrics.height),radius.panel)
     shadow.Visible=false
-    local mask=box(stage,"Window",460,284,920,568,nil,24,2,"CanvasGroup")
+    local mask=box(stage,"Window",460,284,920,568,nil,radius.panel,2,"CanvasGroup")
     mask.AnchorPoint=vec(.5,.5)
     local root=box(mask,"Layout",0,0,920,568)
     root.AnchorPoint=vec(.5,.5)
@@ -1847,73 +2044,24 @@ function Xenith:CreateWindow(options)
     local function layer(name,x,y,w,h,z,base)
         return box(base or root,name,x,y,w,h,nil,nil,z)
     end
-    local body=layer("Main content",0,66,920,430,10)
-    local head=layer("Header",0,0,920,66,20)
-    local nav=layer("Navigation",0,503,920,54,23)
-    local status=layer("Status",0,496,920,72,22)
-    local inspector=layer("Inspector",0,66,920,430,25)
+    local body=layer("Main content",0,metrics.header,920,458,10)
+    local head=layer("Header",0,0,920,metrics.header,20)
+    local nav=layer("Navigation",0,0,920,metrics.header,23)
+    local status=layer("Status",0,524,920,metrics.footer,22)
+    local inspector=layer("Inspector",0,metrics.header,920,458,25)
     inspector.Visible=false inspector.ClipsDescendants=true
     local menus=layer("Dropdowns",0,0,920,568,30)
     local tips=layer("Tooltips",0,0,920,568,40)
     local modal=layer("Modal dialogs",0,0,920,568,50)
     local alerts=layer("Notifications",0,0,920,568,90,stage)
-    local polish=skin.edge
     local mode,tab,compact="opening",0,false
-    ui.tints=setmetatable({},{__mode="k"})
     ui.banners={}
     ui.started=os.clock()
-    local function themed(o,role,color)
-        ui.tints[o]={role or "control",color or 4}
-        if ui.paint then ui.paint(o,false) end
-        return o
-    end
-    function ui.alpha(role)
-        if state["Solid surfaces"] then return 0 end
-        return ui.tokens.opacity[role]*(state["Background transparency"]/22)
-    end
-    function ui.accent() return rgb(ui.tokens.accent[state.Theme] or "ededf0") end
-    function ui.paint(o,animated)
-        local role,col=table.unpack(ui.tints[o])
-        local colors=Config.themes[state.Theme]
-        local tint=if col=="accent" then ui.accent() else rgb(colors[col])
-        local image=o:IsA("ImageLabel")
-        local alpha=ui.alpha(role)
-        local goal=if image then {ImageColor3=tint,ImageTransparency=alpha} else {BackgroundColor3=tint,BackgroundTransparency=alpha}
-        if animated then tween(o,"tint",.19,goal) else
-            cancelTween(o,"tint")
-            if image then o.ImageColor3=tint o.ImageTransparency=alpha
-            else o.BackgroundColor3=tint o.BackgroundTransparency=alpha end
-        end
-    end
-    local function theme(animated)
-        for o in pairs(ui.tints) do
-            if o.Parent then ui.paint(o,animated) end
-        end
-        skin.update()
-        if ui.finish then ui.finish() end
-        if animated then
-            for k,refs in pairs(ui.records) do
-                for _,r in ipairs(refs) do
-                    if r.kind=="Toggle" or r.kind=="Checkbox" or r.kind=="Slider" or r.kind=="ProgressBar" then
-                        for _,fn in ipairs(r.bindings) do fn(state[k],true) end
-                    end
-                end
-            end
-        end
-    end
-    local shell=themed(box(root,"Shell",0,0,920,90,"193338",24),"head",2)
-    local shellLight=skin.light(shell,"ffffff","93a7b3",90)
-    shellLight.Transparency=NumberSequence.new({
-        NumberSequenceKeypoint.new(0,0),NumberSequenceKeypoint.new(.71,0),
-        NumberSequenceKeypoint.new(.86,.79),NumberSequenceKeypoint.new(1,1)})
-    skin.lip(shell,17)
-    skin.reflection(shell,56,.16,24)
-    local sheetFace=themed(box(root,"Workspace surface",1,65,918,502,"122429",23,3),"main",1)
-    skin.light(sheetFace,"fcffff","818b9b",72)
-    skin.reflection(sheetFace,50,.055,22)
-    skin.edge(sheetFace,.88)
-    skin.lip(sheetFace,22)
-    skin.rule(status,32,1,856,.88)
+    local shell=themed(box(root,"Shell",0,0,920,metrics.header,nil,nil,2),"head",2)
+    skin.light(shell)
+    local sheetFace=themed(box(root,"Workspace surface",0,metrics.header,920,458,nil,nil,1),"main",1)
+    skin.light(sheetFace)
+    themed(box(status,"Footer",0,0,920,metrics.footer),"head",2)
     local popup,kind,drag,tip,hovered,anchor,capture
     local depth
     function ui.sync()
@@ -1942,9 +2090,9 @@ function Xenith:CreateWindow(options)
             if depth then depth:Destroy() depth=nil end
             local last=popup
             stop(last)
-            if kind=="Profile" and last.Parent==modal and mode=="open" then
-                last.Interactable=false last.Active=false
-                tween(last,"collapse",.11,{Position=last.Position-xy(0,5),GroupTransparency=1},nil,function() last:Destroy() end)
+            if (kind=="Profile" or kind=="Inbox") and last.Parent==modal and mode=="open" and cap.TweenService and not state["Reduce motion"] then
+                last.Interactable=false last.Active=false last.Name="Closing"
+                tween(last,"collapse",motion.press,{Position=last.Position-xy(0,5),GroupTransparency=1},nil,function() last:Destroy() end)
                 delayTask(.16,function() if last.Parent then last:Destroy() end end)
             else last:Destroy() end
             popup=nil kind=nil
@@ -1964,7 +2112,7 @@ function Xenith:CreateWindow(options)
                 local tx=math.clamp(pos.X+(b.AbsoluteSize.X/scale.Scale-width)/2,6,914-width)
                 local bottom=pos.Y+b.AbsoluteSize.Y/scale.Scale
                 local ty=math.clamp(if bottom+34>568 then pos.Y-31 else bottom+5,5,537)
-                tip=box(tips,"Tooltip",tx,ty+3,width,26,"303745",6)
+                tip=box(tips,"Tooltip",tx,ty+3,width,26,4,6)
                 themed(tip,"tip",4)
                 tip.BackgroundTransparency=1
                 tween(tip,"tint",.14,{BackgroundTransparency=ui.alpha("tip")})
@@ -1978,23 +2126,34 @@ function Xenith:CreateWindow(options)
         local b=box(p,n,x,y,w,h,color,r or 6,3,"TextButton")
         b.ClipsDescendants=false
         b.Text="" b.AutoButtonColor=false
-        local highlight=box(b,"Feedback",0,0,w,h,"ffffff",r or 6,1)
+        local highlight=box(b,"Feedback",0,0,w,h,n=="Close" and "error" or "hover",r or radius.field,1)
         highlight.BackgroundTransparency=1
         highlight.Size=UDim2.fromScale(1,1)
-        if n=="Close" then highlight.BackgroundColor3=rgb("ff635f") end
-        local over=false
-        local function feedback(a)
+        local over,held,focused=false,false,false
+        local function enabled()
+            if not alive or not b.Parent or mode~="open" then return false end
+            local node=b
+            while node and node~=gui do
+                if node:IsA("GuiObject") and (not node.Interactable or not node.Visible) then return false end
+                node=node.Parent
+            end
+            return true
+        end
+        local function feedback()
             if not alive or not b.Parent then return end
-            tween(highlight,"hover",a<.9 and .085 or .13,{BackgroundTransparency=n=="Close" and a<1 and a-.17 or a})
+            local a=held and .42 or focused and .50 or over and .69 or 1
+            tween(highlight,"hover",held and motion.press or motion.hover,{BackgroundTransparency=a})
         end
         if hint then ui.tip(b,hint) end
-        b.MouseEnter:Connect(function() over=true feedback(.93) end)
-        b.MouseLeave:Connect(function() over=false feedback(1) if hovered==b then hideTip() end end)
-        b.MouseButton1Down:Connect(function() hideTip() feedback(.84) end)
-        b.MouseButton1Up:Connect(function() feedback(over and .93 or 1) end)
+        b.MouseEnter:Connect(function() over=enabled() feedback() end)
+        b.MouseLeave:Connect(function() over=false held=false feedback() if hovered==b then hideTip() end end)
+        b.MouseButton1Down:Connect(function() hideTip() held=enabled() feedback() end)
+        b.MouseButton1Up:Connect(function() held=false feedback() end)
+        b.SelectionGained:Connect(function() focused=true feedback() end)
+        b.SelectionLost:Connect(function() focused=false held=false feedback() end)
         b.Activated:Connect(function()
-            if alive and mode=="open" then
-                hideTip() feedback(over and .93 or 1) fn()
+            if enabled() then
+                hideTip() held=false feedback() fn()
             end
         end)
         return b
@@ -2002,23 +2161,18 @@ function Xenith:CreateWindow(options)
     local function pop(name,x,y,w,h,isModal)
         closeMenu()
         kind=name
-        local contextual=isModal and (name=="Profile" or name=="Inbox")
+        local contextual=isModal and (name=="Profile" or name=="Inbox" or name=="Sound previews")
         if isModal and ui.shade and not contextual then ui.shade.Visible=true end
-        local holder=box(isModal and modal or menus,name,x,y-6,w,h,nil,contextual and 20 or 15,2,"CanvasGroup")
-        if not contextual or name~="Profile" then
-            themed(holder,isModal and "modal" or "menu",3)
-            skin.light(holder,"ffffff","bfc9d1",70)
-            polish(holder,.71)
-            skin.lip(holder,15)
-        end
+        local holder=box(isModal and modal or menus,name,x,y-6,w,h,nil,radius.menu,2,"CanvasGroup")
+        themed(holder,isModal and "modal" or "menu",3)
+        skin.light(holder)
         depth=box(holder.Parent,"Elevation",x,y,w,h,nil,nil,1)
         local function follow()
             if popup~=holder or not depth then return end
-            local inset=contextual and name=="Profile" and 25 or 0
-            depth.Position=holder.Position+xy(0,inset)
-            depth.Size=holder.Size-xy(0,inset)
+            depth.Position=holder.Position
+            depth.Size=holder.Size
         end
-        skin.shade(depth,contextual and 20 or 15)
+        skin.shade(depth,radius.menu)
         holder:GetPropertyChangedSignal("Size"):Connect(follow)
         holder:GetPropertyChangedSignal("Position"):Connect(follow)
         holder.ClipsDescendants=true
@@ -2026,7 +2180,7 @@ function Xenith:CreateWindow(options)
         popup=holder follow()
         alerts.Visible=false
         holder.GroupTransparency=.42
-        tween(holder,"expand",.16,{Position=xy(x,y),GroupTransparency=0})
+        tween(holder,"expand",motion.menu,{Position=xy(x,y),GroupTransparency=0})
         return holder
     end
     local function bind(key,fn)
@@ -2048,14 +2202,14 @@ function Xenith:CreateWindow(options)
         local old=state[key]
         state[key]=Registry.copy(v)
         for _,fn in ipairs(bindings[key]) do fn(v,true) end
-        if key=="Theme" or key=="Background transparency" or key=="Solid surfaces" then theme(key=="Theme") end
+        if key=="Theme" or key=="Background transparency" or key=="Solid surfaces" then ui.repaint(key=="Theme") end
         if key=="Interface scale" then resize() end
         if (key=="Animate wave" or key=="Reduce motion") and ui.sync then ui.sync() end
         if key=="Recent actions" and not v then table.clear(ui.recent) end
         if key=="Notifications" and not v then clearAlerts() end
         local mixChanged=key=="Volume" or key=="Window volume" or key=="Alert volume" or key=="Interaction volume"
         if mixChanged or key=="Interface sounds" then play(nil) end
-        if not quiet and not mixChanged then
+        if not quiet and not mixChanged and key~="Background transparency" and key~="Interface scale" then
             play(if typeof(v)=="boolean" then (v and "on" or "off") else "press")
         end
         local function emit()
@@ -2085,6 +2239,41 @@ function Xenith:CreateWindow(options)
             end
             if change(key,nextValue,true) then play("select") end
         end
+        if r.preview then
+            -- Previews intentionally show their target palettes, even while
+            -- the containing panel follows the selected theme.
+            local cards={}
+            for i,name in ipairs(r[5]) do
+                local palette=ui.paletteFor(name)
+                local card=button(parent,name,-242+(i-1)*138,-10,130,70,function()
+                    closeMenu() choose(name)
+                end,nil,nil,radius.control)
+                local function swatch(n,sx,sy,sw,sh,ink,rad)
+                    local patch=box(card,n,sx,sy,sw,sh,nil,rad,2)
+                    patch.BackgroundColor3=palette[ink] patch.BackgroundTransparency=0
+                end
+                swatch("Canvas",4,4,122,36,1,5)
+                swatch("Tab",13,11,20,3,"accent",2)
+                swatch("Label",13,22,48,3,"secondary",1)
+                swatch("Detail",13,29,31,2,"rail",1)
+                swatch("Track",94,21,21,10,"accent",5)
+                swatch("Thumb",107,23,6,6,"onAccent",3)
+                local title=label(card,name,9,40,95,27,fontSize.body,"primary",medium)
+                local check=icon(card,"check",106,47,14,14,"accent")
+                if not check.Visible then check=box(card,"Active",111,51,6,6,"accent",3,4) end
+                cards[name]={card,title,check}
+            end
+            bind(key,function(value,animated)
+                for name,parts in pairs(cards) do
+                    local selected=name==value
+                    parts[3].Visible=selected
+                    ui.ink(parts[2],"TextColor3",selected and "accent" or "secondary")
+                    ui.ink(parts[1],"BackgroundColor3",selected and "selected" or 4,animated and motion.hover or nil)
+                    parts[1].BackgroundTransparency=selected and 0 or .64
+                end
+            end)
+            return
+        end
         local b
         b=themed(button(parent,key,x,y,width,key=="Theme" and 31 or 30,function()
             play("dropdown")
@@ -2110,25 +2299,30 @@ function Xenith:CreateWindow(options)
                         end
                     end
                 end)
-                label(option,item,9,0,w-37,30,12,"e6e6eb")
+                local themeItem=key=="Theme" and Config.themes[item]
+                if themeItem then
+                    local chip=box(option,"Preview",8,8,14,14,nil,4,3)
+                    chip.BackgroundColor3=ui.paletteFor(item).accent chip.BackgroundTransparency=0
+                end
+                label(option,item,themeItem and 30 or 9,0,w-(themeItem and 58 or 37),30,fontSize.body,"primary")
                 if r.kind=="MultiSelect" then
-                    local mark=icon(option,"check",w-29,8,14,14,"dcdce0")
+                    local mark=icon(option,"check",w-29,8,14,14,"accent")
                     if not mark.Visible then
                         mark:Destroy()
-                        mark=label(option,"+",w-29,6,14,18,15,"dcdce0",bold,center)
+                        mark=label(option,"+",w-29,6,14,18,15,"accent",bold,center)
                         mark.Name="check"
                     end
                     mark.Visible=table.find(state[key],item)~=nil
-                elseif item==state[key] and not icon(option,"check",w-29,8,14,14,"dcdce0").Visible then
-                    box(option,"Selected",w-24,12,6,6,"eeeeef",3)
+                elseif item==state[key] and not icon(option,"check",w-29,8,14,14,"accent").Visible then
+                    box(option,"Selected",w-24,12,6,6,"accent",3)
                 end
             end
-        end,nil,"272e39"))
+        end,nil,4))
         skin.inset(b,true)
-        local value=label(b,"Selection",10,0,width-36,30,12,"e6e6eb")
-        local arrow=icon(b,"chevron-down",width-23,8,14,14,"c5dbde")
+        local value=label(b,"Selection",10,0,width-36,30,12,"primary")
+        local arrow=icon(b,"chevron-down",width-23,8,14,14,"secondary")
         if not arrow.Visible then
-            arrow=label(b,"›",width-23,6,16,17,16,"c5dbde",nil,center)
+            arrow=label(b,"›",width-23,6,16,17,16,"secondary",nil,center)
             arrow.Rotation=90
         end
         -- Offer direct selection when the complete choice set fits. The
@@ -2141,10 +2335,10 @@ function Xenith:CreateWindow(options)
             segments={}
             local count=#optionsRef
             local direct=r.wide and count>=2 and count<=3
-            local step=math.floor(246/math.max(1,count))
+            local step=math.floor(231/math.max(1,count))
             if direct then
                 for _,item in ipairs(optionsRef) do
-                    if 8*(utf8.len(item) or #item)+27>step then direct=false break end
+                    if 7*(utf8.len(item) or #item)+25>step then direct=false break end
                 end
             end
             value.Visible=not direct
@@ -2155,13 +2349,11 @@ function Xenith:CreateWindow(options)
                 local pos=124-step*(count-i+1)
                 local part=button(parent,"Option "..i,pos,11,step-5,30,function()
                     closeMenu() choose(item)
-                end,nil,"ffffff",multi and 15 or 8)
-                skin.accent(part)
-                local border=skin.edge(part,.8)
-                local tick=icon(part,"check",7,8,14,14,"c8fff1")
-                if not tick.Visible then tick=box(part,"Checked",10,12,6,6,"c8fff1",3,4) end
+                end,nil,4,radius.field)
+                local tick=icon(part,"check",5,8,14,14,"accent")
+                if not tick.Visible then tick=box(part,"Checked",10,12,6,6,"accent",3,4) end
                 local text=label(part,item,0,0,step-5,30,13,nil,medium,center)
-                table.insert(segments,{key=part,border=border,mark=tick,title=text,name=item})
+                table.insert(segments,{key=part,mark=tick,title=text,name=item})
             end
         end
         bind(key,function(v,animated)
@@ -2170,12 +2362,9 @@ function Xenith:CreateWindow(options)
             for _,part in ipairs(segments) do
                 local selected=if multi then table.find(v,part.name)~=nil else v==part.name
                 part.mark.Visible=selected
-                part.title.TextColor3=rgb(selected and "effffc" or "c0d1d3")
-                part.title.Position=xy(selected and 7 or 0,0)
-                part.border.Transparency=selected and .48 or .86
-                local opacity=selected and .78 or .995
-                if animated then tween(part.key,"select",.14,{BackgroundTransparency=opacity})
-                else part.key.BackgroundTransparency=opacity end
+                ui.ink(part.title,"TextColor3",selected and "accent" or "secondary")
+                ui.ink(part.key,"BackgroundColor3",selected and "selected" or 4,animated and motion.hover or nil)
+                part.title.Position=xy(selected and 8 or 0,0)
             end
         end)
         return b
@@ -2183,39 +2372,26 @@ function Xenith:CreateWindow(options)
     local function toggle(p,key)
         local b=button(p,key,122,16,38,21,function()
             closeMenu() change(key,not state[key])
-        end,nil,"495b60",11)
-        skin.edge(b,.77)
-        skin.light(b,"faffff","cedce2")
-        local thumb=box(b,"Thumb",3,3,15,15,"ffffff",8,2)
-        skin.edge(thumb,.72,"09171b")
+        end,nil,"rail",11)
+        skin.light(b)
+        local thumb=box(b,"Thumb",3,3,15,15,"primary",8,3)
         bind(key,function(on,animate)
             local pos=xy(on and 20 or 3,3)
-            thumb.BackgroundColor3=on and rgb("11282b") or rgb("e9f0f1")
-            local c=on and ui.accent() or rgb("475b60")
-            if animate then
-                tween(b,"track",.18,{BackgroundColor3=c})
-                tween(thumb,"slide",.2,{Position=pos},Enum.EasingStyle.Back)
-            else thumb.Position=pos b.BackgroundColor3=c end
+            ui.ink(thumb,"BackgroundColor3",on and "onAccent" or "primary")
+            ui.ink(b,"BackgroundColor3",on and "accent" or "rail",animate and motion.toggle or nil)
+            if animate then tween(thumb,"slide",motion.toggle,{Position=pos})
+            else cancelTween(thumb,"slide") thumb.Position=pos end
         end)
     end
     local function slider(p,r)
         local key=r[1]
-        local length=r.wide and 226 or 104
+        local length=r.wide and 156 or 104
         local track=box(p,key,104-length,11,length+56,30)
-        local rail=box(track,"Rail",0,13,length,5,"475b60",3)
-        skin.edge(rail,.89)
-        local fill=box(rail,"Level",0,0,0,5,"eeeeef",3)
-        local knob=box(rail,"Thumb",0,-5,15,15,"ffffff",8,3)
-        skin.edge(knob,.22)
-        skin.accent(knob)
-        if r.wide then
-            for i=0,4 do
-                local tick=box(track,"Scale",math.floor(length*i/4),24,1,3,"bde0db")
-                tick.BackgroundTransparency=.47
-            end
-        end
+        local rail=box(track,"Rail",0,13,length,4,"rail",radius.track)
+        local fill=box(rail,"Level",0,0,0,4,"accent",radius.track)
+        local knob=box(rail,"Thumb",0,-5,14,14,"accent",7,3)
         local suffix=(r.Suffix and r.Suffix~="" and r.Suffix) or (key=="Volume" and "%" or "")
-        local val=label(track,"Value",length+6,0,50,30,14,"ecfffc",medium,Enum.TextXAlignment.Right)
+        local val=label(track,"Value",length+6,0,50,30,14,"primary",medium,Enum.TextXAlignment.Right)
         local function update(px)
             local f=math.clamp((px-rail.AbsolutePosition.X)/math.max(1,rail.AbsoluteSize.X),0,1)
             local list=r[5]
@@ -2227,9 +2403,20 @@ function Xenith:CreateWindow(options)
             if best~=state[key] then change(key,best,true) end
         end
         local hit=button(track,"Adjust "..key,-8,0,length+16,30,function() end)
-        hit.ZIndex=4
+        hit.ZIndex=4 hit.Feedback.Visible=false
+        local function grip(size)
+            if r.disabled or r.hidden then size=14 end
+            tween(knob,"grip",motion.hover,{Size=xy(size,size)})
+        end
+        knob.AnchorPoint=vec(.5,.5)
+        hit.SelectionGained:Connect(function() grip(17) end)
+        hit.SelectionLost:Connect(function() grip(14) end)
+        hit.MouseEnter:Connect(function() grip(16) end)
+        hit.MouseButton1Down:Connect(function() grip(18) end)
+        hit.MouseButton1Up:Connect(function() grip(16) end)
+        hit.MouseLeave:Connect(function() grip(14) end)
         hit.InputBegan:Connect(function(input)
-            if mode~="open" then return end
+            if mode~="open" or r.disabled or r.hidden then return end
             if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then
                 closeMenu()
                 drag={input,update}
@@ -2237,22 +2424,21 @@ function Xenith:CreateWindow(options)
             end
         end)
         hit.Activated:Connect(function(input)
-            if input and input.UserInputType==Enum.UserInputType.Gamepad1 then
+            if not r.disabled and not r.hidden and input and input.UserInputType==Enum.UserInputType.Gamepad1 then
                 local list=r[5]
-                change(key,list[(table.find(list,state[key]) or 0)%#list+1])
+                change(key,list[(table.find(list,state[key]) or 0)%#list+1],true)
             end
         end)
         bind(key,function(v,animate)
             local list=r[5]
             local x=length*(v-list[1])/(list[#list]-list[1])
-            fill.BackgroundColor3=ui.accent()
             val.Text=tostring(v)..suffix
             if animate and not drag then
-                tween(knob,"slide",.1,{Position=xy(x-7,-5)})
-                tween(fill,"slide",.1,{Size=xy(x,5)})
+                tween(knob,"slide",.1,{Position=xy(x,2)})
+                tween(fill,"slide",.1,{Size=xy(x,4)})
             else
                 cancelTween(knob,"slide") cancelTween(fill,"slide")
-                knob.Position=xy(x-7,-5) fill.Size=xy(x,5)
+                knob.Position=xy(x,2) fill.Size=xy(x,4)
             end
         end)
     end
@@ -2282,9 +2468,12 @@ function Xenith:CreateWindow(options)
     end
     local reflow=0
     local pump
+    local function alertY(index)
+        return metrics.height-metrics.footer-76-(index-1)*70
+    end
     local function positionAlerts()
         for i,item in ipairs(stack) do
-            if not item.leaving then tween(item.node,"move",.27,{Position=xy(550,79+(i-1)*70),GroupTransparency=0}) end
+            if not item.leaving then tween(item.node,"move",motion.notice,{Position=xy(550,alertY(i)),GroupTransparency=0}) end
         end
     end
     local function dismiss(item)
@@ -2312,30 +2501,34 @@ function Xenith:CreateWindow(options)
         if reflow>0 or mode~="open" or not state.Notifications then return end
         while #queue>0 and #stack<5 do
             local note=table.remove(queue,1)
-            local y=79+#stack*70
-            local card=box(alerts,note.message,572,y,350,60,"293344",16,1,"CanvasGroup")
-            themed(card,"toast",3) polish(card,.72)
-            skin.light(card,"ffffff","c0cbcd",65) skin.lip(card,16)
+            local y=alertY(#stack+1)
+            local card=box(alerts,note.message,572,y,350,60,3,radius.menu,1,"CanvasGroup")
+            themed(card,"toast",3)
+            skin.light(card)
             local entry={node=card}
             table.insert(stack,entry)
             card.GroupTransparency=1
-            local disc=box(card,"Type",12,13,34,34,note.color,17)
+            local disc=box(card,"Type",12,13,34,34,note.color,radius.control)
             disc.BackgroundTransparency=.87
             local art=icon(card,note.icon,20,21,18,18,note.color)
             if note.icon=="logo" then art.Position=xy(10,11) art.Size=xy(38,38) end
             if not art.Visible then box(disc,"Signal",13,13,8,8,note.color,4) end
             local w=note.action and 174 or 250
-            local copy=label(card,note.message,57,5,w,50,13,"f2f8f8",medium)
-            copy.TextWrapped=true
+            if note.title then
+                label(card,note.title,57,9,w,20,fontSize.control,"primary",bold)
+                label(card,note.detail,57,29,w,20,fontSize.body,"secondary")
+            else
+                local copy=label(card,note.message,57,5,w,50,fontSize.body,"primary",medium)
+                copy.TextWrapped=true
+            end
             if note.action then
-                box(card,"Divider",237,20,1,20,note.color).BackgroundTransparency=.63
                 local action=button(card,"Action",241,12,65,36,function()
                     dismiss(entry) ui.action(note)
                 end)
                 label(action,note.caption,2,0,61,36,13,note.color,medium,center)
             end
             local x=button(card,"Dismiss",311,15,30,30,function() dismiss(entry) end)
-            icon(x,"x",8,8,14,14,"bcbcc2")
+            icon(x,"x",8,8,14,14,"secondary")
             tween(card,"move",ui.tokens.motion.notice,{Position=xy(550,y),GroupTransparency=0})
             if note.duration>0 then
                 local bar=box(card,"Time left",18,58,314,2,note.color,1)
@@ -2349,6 +2542,7 @@ function Xenith:CreateWindow(options)
         if type(message)=="table" then opts=message message=opts.Message or opts.Text end
         opts=type(opts)=="table" and opts or {}
         message=message or opts.Title
+        local title=message and message~="" and opts.Description and opts.Description~="" and tostring(message)
         if opts.Description and opts.Description~="" then
             message=(message and message~="" and tostring(message).."\n" or "")..tostring(opts.Description)
         end
@@ -2356,9 +2550,9 @@ function Xenith:CreateWindow(options)
         local severity=tostring(opts.Type or "info"):lower()
         local kinds={success={"check","success"},info={"bell","notice"},warning={"activity","warning"},error={"x","error"}}
         local pair=kinds[severity] or kinds.info
-        local n={message=tostring(message),caption=tostring(opts.Label or "View"),
+        local n={message=tostring(message),title=title,detail=tostring(opts.Description or ""),caption=tostring(opts.Label or "View"),
             action=type(opts.Action)=="function" and opts.Action or nil,
-            icon=opts.Icon or pair[1],sound=pair[2],color=ui.tokens.semantic[severity] or ui.tokens.semantic.info,
+            icon=opts.Icon or pair[1],sound=pair[2],color=ui.tokens.semantic[severity] and severity or "info",
             duration=math.clamp(tonumber(opts.Duration) or tonumber(options.NotificationDuration) or 4.5,0,120)}
         if #queue>=20 then table.remove(queue,1) end
         table.insert(queue,n)
@@ -2383,11 +2577,11 @@ function Xenith:CreateWindow(options)
         label(p,"Notifications",16,9,192,26,16,nil,bold)
         skin.rule(p,16,44,316,.8)
         if n==0 then
-            label(p,state.Notifications and "No recent notifications" or "Notifications are off",16,53,310,28,13,"c4cfe3")
+            label(p,state.Notifications and "No recent notifications" or "Notifications are off",16,53,310,28,13,"secondary")
             return
         end
         local clear=button(p,"Clear all",249,7,86,31,function() api:ClearNotifications() end)
-        label(clear,"Clear all",0,0,86,31,12,"a7e5d7",medium,center)
+        label(clear,"Clear all",0,0,86,31,12,"accent",medium,center)
         local list=box(p,"History",8,45,332,h-53,nil,nil,2,"ScrollingFrame")
         list.ScrollBarThickness=3 list.CanvasSize=xy(0,n*56)
         for i,note in ipairs(ui.notices) do
@@ -2404,26 +2598,21 @@ function Xenith:CreateWindow(options)
 
 -- Components
     local tabsUI,panels,widgets={}, {}, {}
-    local tray=skin.console(nav,content,themed)
-    if content then nav.Position=xy(0,514) end
-    local under=box(nav,"Foot",0,0,400,54)
-    skin.shade(under,27)
-    local rail=box(nav,"Tabs",105,0,500,54,nil,nil,4,"ScrollingFrame")
+    -- The navigation rail shares the title bar. Footer actions stay stationary.
+    local navStart=206
+    local rail=box(nav,"Tabs",206,0,500,66,nil,nil,4,"ScrollingFrame")
     rail.ScrollingDirection=Enum.ScrollingDirection.X
     rail.ScrollBarThickness=0 rail.ClipsDescendants=true rail.CanvasSize=xy(0,0)
-    local selector=skin.accent(box(rail,"Active selector",0,8,1,38,"92efd5",19,1))
-    skin.light(selector,"ffffff","d6f3ee")
-    skin.edge(selector,.76)
+    local selector=box(rail,"Active selector",0,62,1,3,"accent",2,1)
     local profile,brand,transition
-    ui.shade=button(modal,"Dismiss overlay",0,0,920,568,closeMenu,nil,"000000",0)
+    ui.shade=button(modal,"Dismiss overlay",0,0,920,568,closeMenu,nil,"shadow",0)
     ui.shade.ZIndex=1 ui.shade.Visible=false ui.shade.BackgroundTransparency=.66
     ui.shade.Feedback.Visible=false
-    local baseY=content and 26 or 15
-    local current=label(status,"",32,baseY,100,38,13,"9db9bd",medium)
+    local current=label(status,"",214,0,336,44,fontSize.meta,"muted",medium)
     local function tool(parent,name,glyph,x,y,fn,fallback)
-        local b=button(parent,name,x,y,32,32,fn,name,nil,16)
+        local b=button(parent,name,x,y,32,32,fn,name,nil,radius.control)
         b.ZIndex=5
-        local g=icon(b,glyph,7,7,18,18,"d6d6db")
+        local g=icon(b,glyph,7,7,18,18,"secondary")
         if not g.Visible then label(b,fallback,0,0,32,32,13,nil,medium,center).Name="Fallback" end
         return b,g
     end
@@ -2437,12 +2626,20 @@ function Xenith:CreateWindow(options)
     local following=tool(nav,"Later tabs","chevron-right",700,13,function() scrollBy(360) end,"›")
     local function dismissInspector()
         closeMenu()
-        ui.inspecting=false inspector.Visible=false
-        if ui.settingsButton then ui.settingsButton.BackgroundTransparency=1 end
+        ui.inspecting=false
+        local panel=ui.drawerPanel
+        inspector.Interactable=false
+        if panel and panel.Parent and inspector.Visible then
+            tween(panel,"drawer",motion.collapse,{Position=xy(920,0)},nil,function()
+                if not ui.inspecting then inspector.Visible=false end
+            end)
+        else inspector.Visible=false end
+        ui.drawerPanel=nil
+        ui.settingsButton.BackgroundTransparency=1
         ui.sync()
     end
-    local dismiss=button(inspector,"Return to workspace",0,0,472,430,dismissInspector,nil,"020a10",0)
-    dismiss.BackgroundTransparency=.78 dismiss.Feedback.Visible=false
+    local dismiss=button(inspector,"Return to workspace",0,0,472,458,dismissInspector,nil,nil,0)
+    dismiss.Feedback.Visible=false
     local function selectTab(index,quiet,focus,keepDrawer)
         local entry=ui.tabs[index]
         if not alive or mode=="closing" or not entry or entry.hidden then return end
@@ -2450,10 +2647,11 @@ function Xenith:CreateWindow(options)
         if entry.drawer then
             local panel=panels[index]
             if not ui.inspecting then
-                ui.inspecting=true inspector.Visible=true panel.Visible=true
-                panel.Position=xy(920,0)
+                ui.inspecting=true inspector.Interactable=true panel.Visible=true
+                ui.drawerPanel=panel
+                if not inspector.Visible then panel.Position=xy(920,0) end
+                inspector.Visible=true
                 tween(panel,"drawer",ui.tokens.motion.drawer,{Position=xy(472,0)})
-                ui.settingsButton.BackgroundColor3=rgb("466261")
                 ui.settingsButton.BackgroundTransparency=0
             end
         else
@@ -2461,20 +2659,20 @@ function Xenith:CreateWindow(options)
             local changed=tab~=index
             local direction=ui.tabs[tab] and (ui.tabs[tab].x or 0)>entry.x and -1 or 1
             tab=index
-            current.Text=string.format("%02d   /   %02d",entry.ordinal,ui.pageCount)
+            current.Text=ui.pageCount>1 and string.format("%s   ·   %d of %d",entry.name,entry.ordinal,ui.pageCount) or ""
             for i,part in ipairs(tabsUI) do
                 if not ui.tabs[i].drawer then
                     local active=i==tab
-                    part.title.TextColor3=rgb(active and "10272b" or "d2e2e3")
+                    ui.ink(part.title,"TextColor3",active and "primary" or "muted")
                     part.title.FontFace=Font.new(Config.font,active and bold or medium)
-                    if part.glyph.Name~="logo" then part.glyph.ImageColor3=rgb(active and "10272b" or "d2e2e3") end
+                    if part.glyph.Name~="logo" then ui.ink(part.glyph,"ImageColor3",active and "accent" or "muted") end
                     panels[i].Visible=active
                 end
             end
-            local goal={Position=xy(entry.x+3,8),Size=xy(entry.width-6,38)}
+            local goal={Position=xy(entry.x+10,62),Size=xy(entry.width-20,3)}
             selector.Visible=true
             if changed and not quiet then
-                tween(selector,"slide",.19,goal)
+                tween(selector,"slide",motion.tab,goal)
                 panels[index].GroupTransparency=.38
                 panels[index].Position=xy(state["Reduce motion"] and 0 or 12*direction,0)
                 tween(panels[index],"page",ui.tokens.motion.content,{GroupTransparency=0,Position=xy(0,0)})
@@ -2489,8 +2687,9 @@ function Xenith:CreateWindow(options)
         if focus then
             local row=widgets[index][focus]
             local list=lists[index]
+            cancelTween(list,"scroll")
             list.CanvasPosition=vec(0,math.clamp(row.Position.Y.Offset-12,0,math.max(0,list.CanvasSize.Y.Offset-list.Size.Y.Offset)))
-            row.BackgroundColor3=ui.accent() row.BackgroundTransparency=.86
+            skin.accent(row) row.BackgroundTransparency=.86
             tween(row,"flash",.54,{BackgroundTransparency=1})
         end
     end
@@ -2502,45 +2701,53 @@ function Xenith:CreateWindow(options)
         elseif kindName=="Slider" then slider(p,r)
         elseif kindName=="Dropdown" or kindName=="MultiSelect" then menuControl(p,r,26,11,134)
         elseif kindName=="ProgressBar" then
-            local length=r.wide and 226 or 104
-            local track=box(p,"Progress",104-length,24,length,4,"485b60",2)
-            local fill=box(track,"Value",0,0,0,4,"eeeeef",2)
+            local length=r.wide and 156 or 104
+            local track=box(p,"Progress",104-length,24,length,4,"rail",2)
+            local fill=box(track,"Value",0,0,0,4,"accent",2)
             local value=label(p,"",110,11,50,30,12,nil,medium,Enum.TextXAlignment.Right)
             bind(key,function(v,animate)
-                fill.BackgroundColor3=ui.accent()
                 local size=xy(length*v,4)
                 if animate then tween(fill,"fill",.18,{Size=size}) else fill.Size=size end
                 value.Text=tostring(math.round(v*100)).."%"
             end)
         elseif kindName=="Badge" then
-            local badge=themed(box(p,key,46,13,114,26,"252c38",13))
+            local badge=themed(box(p,key,46,13,114,26,4,13))
             skin.inset(badge,true)
-            local value=label(badge,"",6,0,102,26,12,ui.tokens.semantic[opts.Type and string.lower(opts.Type) or "info"] or "ccd9eb",medium,center)
+            local value=label(badge,"",6,0,102,26,12,opts.Type and ui.tokens.semantic[string.lower(opts.Type)] and string.lower(opts.Type) or "info",medium,center)
             bind(key,function(v) value.Text=v end)
         elseif kindName=="Checkbox" then
-            local b=button(p,key,140,16,20,20,function() change(key,not state[key]) end,nil,"49494e",5)
+            local b=button(p,key,140,16,20,20,function() change(key,not state[key]) end,nil,"rail",5)
             skin.inset(b,true)
-            local mark=icon(b,"check",2,2,16,16,"171719")
-            if not mark.Visible then mark=box(b,"Selected",6,6,8,8,"171719",2,3) end
+            local mark=icon(b,"check",2,2,16,16,"onAccent")
+            if not mark.Visible then mark=box(b,"Selected",6,6,8,8,"onAccent",2,3) end
             bind(key,function(v)
                 mark.Visible=v
-                tween(b,"check",.14,{BackgroundColor3=v and ui.accent() or rgb("49494e")})
+                ui.ink(b,"BackgroundColor3",v and "accent" or "rail",motion.hover)
             end)
         elseif kindName=="Input" then
-            local edit=themed(box(p,key,0,11,160,30,"272e39",6,3,"TextBox"))
-            edit.TextSize=12 edit.TextColor3=white edit.FontFace=Font.new(Config.font)
+            local edit=themed(box(p,key,0,10,160,32,nil,radius.field,3,"TextBox"),"control","well")
+            edit.TextSize=fontSize.body edit.FontFace=Font.new(Config.font)
+            ui.ink(edit,"TextColor3","primary")
+            ui.ink(edit,"PlaceholderColor3","muted")
+            make("UIPadding",edit,{PaddingLeft=UDim.new(0,9),PaddingRight=UDim.new(0,9)})
+            edit.TextXAlignment=Enum.TextXAlignment.Left
             edit.ClearTextOnFocus=false edit.ClipsDescendants=true
             edit.PlaceholderText=opts.Placeholder or ""
-            local outline=skin.edge(edit,.8)
-            skin.light(edit,"d5dfe3","ffffff")
-            edit.Focused:Connect(function() outline.Transparency=.12 outline.Color=ui.accent() end)
+            local outline=skin.edge(edit,.89)
+            local function focus(ink,alpha)
+                ui.ink(outline,"Color",ink)
+                tween(outline,"focus",motion.focus,{Transparency=alpha})
+            end
+            edit.MouseEnter:Connect(function() if not edit:IsFocused() then focus("secondary",.61) end end)
+            edit.MouseLeave:Connect(function() if not edit:IsFocused() then focus("secondary",.89) end end)
+            edit.Focused:Connect(function() focus("accent",.12) end)
             edit.FocusLost:Connect(function()
                 if not alive then return end
-                outline.Transparency=.8 outline.Color=white
+                focus("secondary",.89)
                 if r.dead or r.hidden or r.disabled then return end
                 local ok,why=change(key,edit.Text)
                 if not ok then
-                    outline.Transparency=.12 outline.Color=rgb(ui.tokens.semantic.error)
+                    focus("error",.12)
                     edit.Text=state[key] api:Error(why or "Check your input")
                 end
             end)
@@ -2553,7 +2760,7 @@ function Xenith:CreateWindow(options)
                 local menu=pop("Key capture",310,231,300,106,true)
                 label(menu,"Press a key",16,10,260,28,15,nil,bold)
                 local cancel=button(menu,"Cancel",10,56,280,35,closeMenu)
-                label(cancel,"Cancel",0,0,280,35,13,"dcdce0",nil,center)
+                label(cancel,"Cancel",0,0,280,35,13,"accent",nil,center)
                 capture=function(code)
                     if code==Enum.KeyCode.LeftControl or code==Enum.KeyCode.RightControl then return end
                     for other in pairs(ui.keys) do
@@ -2564,7 +2771,7 @@ function Xenith:CreateWindow(options)
                     closeMenu()
                     if change(key,code.Name,true) then play("bind") end
                 end
-            end,nil,"272e39"))
+            end,nil,4))
             skin.inset(b,true)
             caption=label(b,"Binding",0,0,32,26,13,nil,medium,center)
             bind(key,function(v)
@@ -2600,9 +2807,10 @@ function Xenith:CreateWindow(options)
                 local hue,sat,val=state[key]:ToHSV()
                 for i,title in ipairs({"H","S","V"}) do
                     local y=9+(i-1)*31
-                    label(panel,title,12,y,20,28,12,"a1a1a8")
-                    local bar=box(panel,title,40,y+10,170,8,"ffffff",4)
-                    fields[i]={gradient=make("UIGradient",bar,{}),level=box(bar,"Handle",0,-4,6,16,"ffffff",3)}
+                    label(panel,title,12,y,20,28,12,"muted")
+                    local bar=box(panel,title,40,y+10,170,8,nil,4)
+                    bar.BackgroundTransparency=0
+                    fields[i]={gradient=make("UIGradient",bar,{}),level=box(bar,"Handle",0,-4,6,16,"primary",3)}
                     local hit=button(panel,title,36,y,178,28,function() end)
                     hit.InputBegan:Connect(function(input)
                         if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
@@ -2619,9 +2827,10 @@ function Xenith:CreateWindow(options)
                 end
                 update()
                 local done=button(panel,"Done",10,103,210,32,closeMenu)
-                label(done,"Done",0,0,210,32,12,"dcdce0",nil,center)
-            end,nil,"ffffff")
-            skin.edge(b,.56)
+                label(done,"Done",0,0,210,32,12,"accent",nil,center)
+            end)
+            b.BackgroundTransparency=0
+            skin.edge(b,.76)
             bind(key,function(v) b.BackgroundColor3=v end)
         end
     end
@@ -2639,9 +2848,10 @@ function Xenith:CreateWindow(options)
         end
         ui.inspectorEntry=settings
         ui.settingsButton.Visible=settings~=nil
+        if settings then ui.settingsName.Text=settings.name end
         if settings and ui.gear.Name~=settings.icon then
             ui.gear:Destroy()
-            ui.gear=icon(ui.settingsButton,settings.icon,7,7,18,18,"d6d6db")
+            ui.gear=icon(ui.settingsButton,settings.icon,7,7,18,18,"secondary")
             if ui.settingsButton:FindFirstChild("Fallback") then
                 ui.settingsButton.Fallback.Visible=not ui.gear.Visible
             end
@@ -2656,35 +2866,26 @@ function Xenith:CreateWindow(options)
         for ordinal,i in ipairs(order) do
             local e,part=ui.tabs[i],tabsUI[i]
             local hasIcon=part.glyph.Visible
-            local pad=hasIcon and 43 or 18
-            local width=compact and hasIcon and 46 or math.clamp(pad+19+8*(utf8.len(e.name) or #e.name),86,196)
+            local pad=hasIcon and 39 or 18
+            local width=compact and hasIcon and 46 or math.clamp(pad+18+8*(utf8.len(e.name) or #e.name),86,196)
             e.x=x e.width=width e.ordinal=ordinal
-            part.btn.Position=xy(x,8) part.btn.Size=xy(width,38)
-            part.glyph.Position=xy(compact and 15 or 18,11)
+            part.btn.Position=xy(x+3,14) part.btn.Size=xy(width-6,metrics.tab)
+            part.glyph.Position=xy(12,11)
             part.title.Visible=not compact or not hasIcon
-            part.title.Position=xy(pad,0) part.title.Size=xy(width-pad-9,38)
+            part.title.Position=xy(pad,0) part.title.Size=xy(width-pad-5,metrics.tab)
             part.title.TextXAlignment=hasIcon and Enum.TextXAlignment.Left or center
             if not hasIcon then part.title.Position=xy(6,0) part.title.Size=xy(width-12,38) end
             x+=width
         end
-        local left=ui.palette and 62 or 8
-        local right=settings and 62 or 8
-        local overflow=x>640-left-right
+        local available=712-navStart
+        local overflow=x>available
         local arrows=overflow and 34 or 0
-        railWidth=math.min(x,640-left-right-arrows*2)
-        local width=railWidth+left+right+arrows*2
-        local start=math.floor(460-width/2)
+        railWidth=math.min(x,available-arrows*2)
+        local start=math.clamp(math.floor(460-railWidth/2),navStart+arrows,712-railWidth-arrows)
         nav.Visible=ui.palette or settings~=nil or x>0
-        tray.Position=xy(start,0) tray.Size=xy(width,54)
-        under.Position=tray.Position under.Size=tray.Size
-        ui.field.Position=xy(start+9,11)
-        ui.settingsButton.Position=xy(start+width-41,11)
-        ui.before.Visible=ui.palette and x>0
-        ui.after.Visible=settings~=nil and x>0
-        ui.before.Position=xy(start+54,17) ui.after.Position=xy(start+width-55,17)
-        previous.Position=xy(start+left,11) following.Position=xy(start+width-right-32,11)
-        rail.Position=xy(start+left+arrows,0)
-        rail.Size=xy(railWidth,54)
+        previous.Position=xy(start-34,17) following.Position=xy(start+railWidth+2,17)
+        rail.Position=xy(start,0)
+        rail.Size=xy(railWidth,66)
         rail.CanvasSize=xy(x,0) previous.Visible=overflow following.Visible=overflow
         scrollBy(0)
         if #order==0 then
@@ -2705,32 +2906,37 @@ function Xenith:CreateWindow(options)
         local entry=ui.tabs[index]
         entry.index=index
         entry.drawer=t._inspector==ui
-        local btn=button(rail,name,0,8,100,38,function() selectTab(entry.index) end,function() return entry.name end,nil,19)
-        local glyph=icon(btn,t.Icon or "house",12,12,16,16,"a1a1a8")
-        local title=label(btn,name,36,0,64,40,14,"a1a1a8",medium)
+        local btn=button(rail,name,0,8,100,38,function() selectTab(entry.index) end,function() return entry.name end,nil,radius.control)
+        local glyph=icon(btn,t.Icon or "house",12,12,16,16,"muted")
+        local title=label(btn,name,36,0,64,38,fontSize.nav,"muted",medium)
         tabsUI[index]={btn=btn,glyph=glyph,title=title}
         local drawer=entry.drawer
-        local panel=box(drawer and inspector or body,name,drawer and 472 or 0,0,drawer and 448 or 920,430,
-            drawer and "1d1d20" or nil,drawer and 20 or nil,4,"CanvasGroup")
+        local panel=box(drawer and inspector or body,name,drawer and 472 or 0,0,drawer and metrics.drawer or metrics.width,458,
+            nil,nil,4,"CanvasGroup")
         if drawer then
             themed(panel,"modal",2)
-            skin.light(panel,"ffffff","b7c2c9",64) skin.edge(panel,.75) skin.lip(panel,18)
-            skin.rule(panel,17,56,414,.78)
-            tool(panel,"Close settings","x",402,12,dismissInspector,"×")
+            skin.light(panel)
+            tool(panel,"Close settings","x",403,14,dismissInspector,"×")
         end
         panel.Visible=false panels[index]=panel widgets[index]={}
-        local heading=label(panel,name,drawer and 21 or 32,drawer and 9 or 12,drawer and 204 or 640,38,drawer and 21 or 28,nil,bold)
+        local heading=label(panel,name,drawer and 20 or space.margin,drawer and 11 or 13,drawer and 212 or 640,38,
+            drawer and 20 or fontSize.heading,nil,bold)
         if t.Action then
-            local action=themed(button(panel,t.Action,drawer and 256 or 754,drawer and 13 or 15,134,31,
-                function() ui.invoke(entry.name,t.OnAction,api) end,nil,"303034",15))
+            local action=themed(button(panel,t.Action,drawer and 258 or 751,drawer and 14 or 16,137,32,
+                function() play("press") ui.invoke(entry.name,t.OnAction,api) end,nil,nil,radius.control),"control",drawer and 4 or "accent")
             skin.inset(action,true)
-            local act=icon(action,t.ActionIcon or "chevron-right",11,8,15,15,"eeeef0")
-            label(action,t.Action,act.Visible and 34 or 10,0,act.Visible and 96 or 114,31,13,nil,medium)
+            local ink=drawer and "primary" or "onAccent"
+            local act=icon(action,t.ActionIcon or "chevron-right",12,8,15,15,ink)
+            label(action,t.Action,act.Visible and 35 or 10,0,act.Visible and 98 or 117,32,fontSize.body,ink,bold,
+                act.Visible and Enum.TextXAlignment.Left or center)
         end
-        local list=box(panel,"Rows",drawer and 17 or 32,64,drawer and 426 or 876,drawer and 357 or 366,nil,nil,2,"ScrollingFrame")
-        list.ScrollBarThickness=3 list.ScrollBarImageColor3=rgb("789292")
+        local list=box(panel,"Rows",drawer and 17 or space.margin,drawer and 92 or 64,drawer and 426 or 876,
+            drawer and 358 or 382,nil,nil,2,"ScrollingFrame")
+        list.ScrollBarThickness=3
+        if drawer then ui.inspectorList=list end
         list.ClipsDescendants=true list.CanvasSize=xy(0,0)
         lists[index]=list
+        list.InputBegan:Connect(function() cancelTween(list,"scroll") end)
         list:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
             if anchor then closeMenu() end
             if entry.banners then ui.sync() end
@@ -2766,7 +2972,7 @@ function Xenith:CreateWindow(options)
             if not live() or type(value)~="string" or not (value=="logo" or Art.icons[value] or icons[value]) then return false end
             ui.cancel() glyph:Destroy()
             entry.icon=value
-            glyph=icon(btn,value,12,12,16,16,tab==entry.index and "dedee2" or "a1a1a8")
+            glyph=icon(btn,value,12,12,16,16,tab==entry.index and "primary" or "muted")
             tabsUI[entry.index].glyph=glyph
             ui.commands[self.CommandId].icon=value
             ui.reorder()
@@ -2784,13 +2990,13 @@ function Xenith:CreateWindow(options)
             for i=pos,#tabs do ui.tabs[i].index=i end
             if tab==pos then tab=0 elseif tab>pos then tab-=1 end
             if api.Home==self then api.Home=nil end
-            if api.Settings==self then api.Settings=nil end
+            if api.Settings==self then api.Settings=nil ui.inspectorList=nil ui.lastHeading=nil end
             ui.reorder()
             return true
         end
         Components({ui=ui,box=box,label=label,button=button,icon=icon,defs=defs,bindings=bindings,
             callbacks=callbacks,scale=scale,render=valueControl,tip=ui.tip,focus=selectTab,
-            make=make,skin=skin,font=Config.font,polish=polish,player=player,themed=themed,
+            make=make,skin=skin,font=Config.font,player=player,themed=themed,
             context=if cap.Studio then "Studio" elseif options.PrivateServer then "Private server" else "In game",
             tweenService=cap.TweenService and service("TweenService"),
             change=change,play=play,stop=stop,cancel=ui.cancel},entry,tabApi,list,widgets[index])
@@ -2818,13 +3024,13 @@ function Xenith:CreateWindow(options)
         if not alive or mode~="open" or type(cfg)~="table" or not cfg.Title then return false end
         local panel=pop("Dialog",280,194,360,180,true)
         label(panel,cfg.Title,18,13,324,27,16,nil,bold)
-        local message=label(panel,cfg.Description or "",18,43,324,76,13,"cdcdcf")
+        local message=label(panel,cfg.Description or "",18,43,324,76,13,"secondary")
         message.TextWrapped=true message.TextYAlignment=Enum.TextYAlignment.Top
         for i,name in ipairs({cfg.Cancel or "Cancel",cfg.Confirm or "OK"}) do
             local choice=themed(button(panel,name,18+(i-1)*166,128,158,34,function()
-                closeMenu() play("press") ui.invoke("Dialog",cfg.Callback,i==2)
-            end,nil,"252c38"),"control",i==2 and "accent" or 2)
-            label(choice,name,4,0,150,34,13,i==2 and "1b1b1e" or nil,medium,center)
+                closeMenu() play(i==2 and "confirm" or "press") ui.invoke("Dialog",cfg.Callback,i==2)
+            end,nil,4),"control",i==2 and "accent" or 2)
+            label(choice,name,4,0,150,34,13,i==2 and "onAccent" or nil,medium,center)
         end
         return true
     end
@@ -2835,19 +3041,15 @@ function Xenith:CreateWindow(options)
 
 
     -- Keep the account and window controls separate from the page navigator.
-    local well=box(head,"Window controls",822,16,74,34,"06161c",17,1)
-    well.BackgroundTransparency=.56
-    skin.inset(well,false)
     tool(head,"Minimize","minus",825,17,function() transition("mini") end,"–")
     tool(head,"Close","x",861,17,function() transition("closed") end,"×")
-    box(head,"Window divider",859,26,1,14,"96bbbf",nil,3).BackgroundTransparency=.69
     local function portrait(parent,x,y,size)
-        local photo=box(parent,"Avatar",x,y,size,size,"38565a",size/2,3,"ImageLabel")
+        local photo=box(parent,"Avatar",x,y,size,size,"rail",size/2,3,"ImageLabel")
         photo.ScaleType=Enum.ScaleType.Crop
-        skin.edge(photo,.66)
+        ui.ink(photo,"BackgroundColor3",4)
         local name=player.DisplayName
         local initial=label(photo,name:sub(1,(utf8.offset(name,2) or 2)-1),0,0,size,size,
-            math.floor(size*.43),"eafffb",bold,center)
+            math.floor(size*.43),"primary",bold,center)
         local function syncInitial()
             initial.Visible=photo.Image=="" or not photo.IsLoaded
         end
@@ -2861,48 +3063,43 @@ function Xenith:CreateWindow(options)
         play("press")
         if kind=="Profile" then closeMenu() return end
         local index=ui.inspectorEntry and ui.inspectorEntry.index
-        local height=index and 264 or 225
-        local p=pop("Profile",588,51,313,height,true)
-        -- Leave room above the account plate for the portrait's raised shoulder.
-        local plate=themed(box(p,"Account",2,25,309,height-27,"1a3137",20),"menu",3)
-        skin.edge(plate,.61) skin.light(plate,"ffffff","afbec3",68)
-        skin.reflection(plate,65,.14,19)
-        local ring=themed(box(p,"Portrait",211,2,79,79,"183235",40,3),"menu",3)
-        skin.edge(ring,.69)
-        local photo=portrait(ring,6,6,67)
+        local height=index and 226 or 188
+        local p=pop("Profile",582,57,306,height,true)
+        local plate=box(p,"Account",0,0,306,height)
+        local ring=box(p,"Portrait",17,17,58,58,nil,nil,3)
+        local photo=portrait(ring,0,0,58)
         ui.profilePhoto=photo
         p.Destroying:Connect(function() if ui.profilePhoto==photo then ui.profilePhoto=nil end end)
-        label(plate,player.DisplayName,19,15,191,25,19,nil,bold)
-        local username=box(plate,"Username",19,42,191,21,nil,nil,3,"TextBox")
+        label(plate,player.DisplayName,90,14,200,24,18,nil,bold)
+        local username=box(plate,"Username",90,37,199,20,nil,nil,3,"TextBox")
         username.Text="@"..player.Name username.ClearTextOnFocus=false username.TextEditable=false
         username.TextXAlignment=Enum.TextXAlignment.Left username.FontFace=Font.new(Config.font,medium)
-        username.TextSize=13 username.TextColor3=rgb("bbd6d8") username.ClipsDescendants=true
-        label(plate,"ID  "..tostring(player.UserId),19,65,244,16,12,"9cb5b8")
-        skin.rule(plate,16,92,277,.8)
+        username.TextSize=fontSize.body ui.ink(username,"TextColor3","secondary") username.ClipsDescendants=true
+        label(plate,"ID  "..tostring(player.UserId),90,58,195,16,fontSize.meta,"muted")
+        skin.rule(plate,18,89,270,.87)
         local function action(name,glyph,y,fn)
-            local a=button(plate,name,7,y,295,36,fn,nil,nil,11)
-            local symbol=icon(a,glyph,12,10,16,16,"c0dddb")
-            label(a,name,symbol.Visible and 41 or 12,0,202,36,14,nil,medium)
-            icon(a,"chevron-right",266,11,14,14,"a6c2c5")
+            local a=button(plate,name,8,y,290,36,function() play("press") fn() end,nil,nil,radius.control)
+            local symbol=icon(a,glyph,11,10,16,16,"secondary")
+            label(a,name,symbol.Visible and 40 or 12,0,220,36,fontSize.control,nil,medium)
+            icon(a,"chevron-right",262,11,14,14,"muted")
         end
         action("Select username","keyboard",99,function()
             username:CaptureFocus()
             username.CursorPosition=#username.Text+1 username.SelectionStart=2
         end)
-        action("View avatar","eye",141,function()
+        action("View avatar","eye",138,function()
             local large=pop("Avatar preview",340,143,240,282,true)
             local preview=portrait(large,28,22,184)
             ui.profilePhoto=preview
             large.Destroying:Connect(function() if ui.profilePhoto==preview then ui.profilePhoto=nil end end)
             label(large,player.DisplayName,14,211,212,25,17,nil,bold,center)
             local done=button(large,"Done",70,240,100,32,closeMenu)
-            label(done,"Done",0,0,100,32,14,"c5ebe6",medium,center)
+            label(done,"Done",0,0,100,32,14,"accent",medium,center)
         end)
-        if index then action("Preferences","settings",183,function() selectTab(index) end) end
+        if index then action("Preferences","settings",177,function() selectTab(index) end) end
     end
     profile=button(head,"Profile",759,13,40,40,ui.profile,"Profile",nil,20)
     local avatar=portrait(profile,3,3,34)
-    box(head,"Profile divider",809,23,1,20,"9ebbbc").BackgroundTransparency=.61
     local avatarTask=task.defer(function()
         if not disabled.Avatar then
         for attempt=1,5 do
@@ -2922,17 +3119,15 @@ function Xenith:CreateWindow(options)
         end
 
     end)
-    local field=tool(nav,"Commands","search",0,11,function() api:OpenPalette() end,"Find")
+    local field=button(nav,"Commands",20,530,176,32,function() api:OpenPalette() end,"Command palette")
     ui.field=field field.Visible=ui.palette
-    ui.before=box(nav,"Search divider",0,17,1,20,"a8dcd5",nil,4)
-    ui.after=box(nav,"Settings divider",0,17,1,20,"a8dcd5",nil,4)
-    ui.before.BackgroundTransparency=.74 ui.after.BackgroundTransparency=.74
-    ui.before.Visible=false ui.after.Visible=false
-    local shortcut=button(status,"Search shortcut",23,baseY+3,106,32,function() api:OpenPalette() end,"Command palette")
-    shortcut.Visible=ui.palette and UIS~=nil
-    current.Visible=not shortcut.Visible
-    local keyHint=label(shortcut,"",0,0,106,32,13,"b1ccce",medium,center)
-    bind("Palette key",function(key) keyHint.Text="Ctrl  +  "..key end)
+    local lens=icon(field,"search",10,8,16,16,"secondary")
+    label(field,"Commands",lens.Visible and 32 or 12,0,76,32,fontSize.body,"secondary",medium)
+    local keyHint=label(field,"",lens.Visible and 107 or 89,5,62,22,fontSize.meta,"secondary",medium,center)
+    keyHint.Visible=UIS~=nil
+    themed(corner(keyHint,5),"control",4)
+    bind("Palette key",function(key) keyHint.Text="Ctrl  "..key end)
+    if not ui.palette then current.Position=xy(32,0) end
     Palette(ui,api,{skin=skin,tween=tween,font=Config.font,pop=pop,close=closeMenu,button=button,box=box,label=label,
         icon=icon,stop=stop,play=play,ready=function() return alive and mode=="open" end})
     ui.add("window:minimize","Minimize window","Window","minus",function() api:Minimize() end)
@@ -2942,32 +3137,31 @@ function Xenith:CreateWindow(options)
     ui.add("window:alerts","Notification center","Window","bell",inbox)
     ui.add("window:profile","View profile","Window","chevrons-up-down",function() ui.profile() end)
     brand=icon(head,"logo",12,2,62,62)
-    local titleLabel=label(head,options.Title or "Xenith",73,0,70,66,21,"f6fffe",bold)
-    local versionLabel=label(head,Xenith.Version,145,1,70,66,14,"bcd2d3",medium)
+    local titleLabel=label(head,options.Title or "Xenith",73,0,70,66,fontSize.brand,"primary",bold)
+    local versionLabel=label(head,Xenith.Version,145,1,70,66,fontSize.meta,"secondary",medium)
     local function placeVersion()
-        local w=titleLabel.Text=="Xenith" and 70 or math.clamp(12*(utf8.len(titleLabel.Text) or #titleLabel.Text)+8,46,470)
+        local w=titleLabel.Text=="Xenith" and 70 or math.clamp(12*(utf8.len(titleLabel.Text) or #titleLabel.Text)+8,46,300)
         titleLabel.Size=xy(w,66)
         versionLabel.Position=xy(75+w,1)
+        navStart=138+w
     end
     placeVersion()
-    local hint=label(status,"",790,baseY,100,38,12,"a9c3c7",medium,Enum.TextXAlignment.Right)
-    bind("Toggle interface",function(key) hint.Text=key.."   /   Hide" end)
+    local hint=label(status,"",588,0,182,44,fontSize.meta,"muted",medium,Enum.TextXAlignment.Right)
+    bind("Toggle interface",function(key) hint.Text=key.."   ·   Minimize" end)
     hint.Visible=UIS and true or false
     local bell=tool(head,"Notifications","bell",711,17,inbox,"Info")
-    ui.count=skin.accent(label(bell,"",18,-1,16,16,10,"102329",bold,center))
+    ui.count=skin.accent(label(bell,"",18,-1,16,16,10,"onAccent",bold,center))
     ui.count.BackgroundTransparency=0 corner(ui.count,8)
     ui.badge()
-    ui.settingsButton,ui.gear=tool(nav,"Settings","settings",0,11,function()
+    ui.settingsButton=button(nav,"Settings",789,530,109,32,function()
         if ui.inspecting then dismissInspector()
         elseif ui.inspectorEntry then selectTab(ui.inspectorEntry.index) end
-    end,"Set")
+    end,nil,"selected",radius.field)
+    ui.settingsButton.BackgroundTransparency=1
+    ui.gear=icon(ui.settingsButton,"settings",7,7,18,18,"secondary")
+    ui.settingsName=label(ui.settingsButton,"Settings",ui.gear.Visible and 33 or 26,0,73,32,fontSize.body,"primary",medium)
     ui.settingsButton.Visible=false
     nav.Visible=ui.palette
-    if ui.palette then
-        tray.Position=xy(425,0) tray.Size=xy(70,54)
-        under.Position=tray.Position under.Size=tray.Size
-        field.Position=xy(444,11)
-    end
     local function inside(o,pos)
         local a,b=o.AbsolutePosition,o.AbsoluteSize
         return pos.X>=a.X and pos.Y>=a.Y and pos.X<=a.X+b.X and pos.Y<=a.Y+b.Y
@@ -2978,14 +3172,14 @@ function Xenith:CreateWindow(options)
     end
 
 
-    -- The full capsule is the hit target. Its palette is independent of the window theme.
+    -- Maintain the obsidian base while tracking the current neutral tones.
     local dock=box(gui,"Dock",0,0,dockSize.X,dockSize.Y,nil,22,95,"TextButton")
     dock.Text="" dock.AutoButtonColor=false dock.AnchorPoint=vec(.5,.5)
     local dockScale=make("UIScale",dock,{Scale=dockFit})
-    local cast=box(dock,"Shadow",1,3,98,44,"030305",22,1)
-    local shade=box(dock,"Penumbra",-2,2,104,46,"030305",23,1)
-    local face=box(dock,"Face",0,0,100,44,"222226",22,2)
-    skin.light(face,"ffffff","56565c")
+    local cast=box(dock,"Shadow",1,3,98,44,"shadow",22,1)
+    local shade=box(dock,"Penumbra",-2,2,104,46,"shadow",23,1)
+    local face=box(dock,"Face",0,0,100,44,"dock",22,2)
+    skin.light(face,"sheen","dockFalloff")
     local dockIcon=icon(dock,"logo",0,0,48,48)
     dockIcon.AnchorPoint=vec(.5,.5)
     dockIcon.Position=UDim2.fromScale(.5,.5)
@@ -2994,7 +3188,7 @@ function Xenith:CreateWindow(options)
     local function respond(size,lift,duration)
         if state["Reduce motion"] then size=1 duration=0 end
         tween(dockScale,"touch",duration,{Scale=dockFit*size},Enum.EasingStyle.Quint)
-        tween(face,"light",duration,{BackgroundColor3=rgb(lift<0 and "1b1b1e" or lift>0 and "2b2b30" or "222226")})
+        ui.ink(face,"BackgroundColor3",lift<0 and "dockPress" or lift>0 and "dockLight" or "dock",duration)
         tween(cast,"depth",duration,{BackgroundTransparency=.77-lift,Position=xy(1,3+math.round(lift*10))})
         tween(shade,"depth",duration,{BackgroundTransparency=.91-lift*.35})
     end
@@ -3107,7 +3301,7 @@ function Xenith:CreateWindow(options)
         stop(dock) disconnectSpring()
         shadow.Visible=false overDock=false
         nav.Position=xy(0,restY) head.Position=xy(0,0)
-        face.BackgroundColor3=rgb("222226") cast.Position=xy(1,3)
+        ui.ink(face,"BackgroundColor3","dock") cast.Position=xy(1,3)
         if target=="closed" or nextGoal==1 then setCursor(profile,false) end
         if target=="closed" then
             mode="closing" clearAlerts() play("close")
@@ -3130,7 +3324,7 @@ function Xenith:CreateWindow(options)
                 if t>=ui.tokens.motion.opening or state["Reduce motion"] then settle() return end
                 local zoom,y,opacity=openingPose(t)
                 local enter=math.clamp((t-.065)/.30,0,1)
-                nav.Position=xy(0,restY+math.round(52*(1-enter)^3))
+                nav.Position=xy(0,restY-math.round(9*(1-enter)^3))
                 head.Position=xy(0,-math.round(9*(1-enter)^3))
                 shadow.Visible=true shadow.GroupTransparency=1-enter
                 compression.Scale=zoom
@@ -3163,7 +3357,7 @@ function Xenith:CreateWindow(options)
         if isDock then
             if mode~="mini" then return end
             stop(dock)
-            respond(.945,-.09,.085)
+            respond(.95,-.09,motion.press)
         elseif mode~="open" or options.Draggable==false then return end
         closeMenu()
         if isDock then captureDockPosition() end
@@ -3174,7 +3368,7 @@ function Xenith:CreateWindow(options)
     else
         dock.Activated:Connect(function() if mode=="mini" then transition("restore") end end)
     end
-    for _,zone in ipairs({{head,0,695,65},{status,143,634,64}}) do
+    for _,zone in ipairs({{head,0,710,65},{status,200,580,44}}) do
         local handle=box(zone[1],"Title drag",zone[2],0,zone[3],zone[4],nil,nil,7)
         handle.Active=true
         handle.InputBegan:Connect(function(i) begin(i,false) end)
@@ -3253,7 +3447,7 @@ function Xenith:CreateWindow(options)
     end
     function api:Set(key,value,opts)
         if not alive then return false end
-        closeMenu()
+        if key~="Theme" and key~="Solid surfaces" and key~="Background transparency" then closeMenu() end
         local silent=opts and opts.Silent==true
         return change(key,value,silent,silent)
     end
@@ -3284,6 +3478,7 @@ function Xenith:CreateWindow(options)
         for job in pairs(pending) do task.cancel(job) end
         table.clear(pending)
         for _,connection in ipairs(links) do connection:Disconnect() end
+        ui.releaseTheme()
         stop() releaseAudio() signal:Destroy()
         ui.save(win,dockPos,ui.pins,api:ExportConfig())
         table.clear(ui.commands) table.clear(callbacks) table.clear(bindings) table.clear(ui.records)
@@ -3297,14 +3492,19 @@ function Xenith:CreateWindow(options)
     local disposer=make("BindableFunction",gui,{Name="XenithUI.Dispose"})
     disposer.OnInvoke=function() api:Destroy() return true end
 
-    function api:SetTitle(title) if alive then titleLabel.Text=title placeVersion() end end
+    function api:SetTitle(title)
+        if not alive then return end
+        local before=navStart
+        titleLabel.Text=title placeVersion()
+        if navStart~=before then ui.reorder() end
+    end
     function api:SetTheme(name) return self:Set("Theme",name) end
     function api:SetVolume(value) return self:Set("Volume",math.clamp(value,0,1)*100) end
     function api:SetAudio(enabled) return self:Set("Interface sounds",enabled) end
     function api:SavePreferences() return alive and ui.save(win,dockPos,ui.pins,self:ExportConfig()) end
     function api:GetPositions() return win,dockPos end
-    Settings(api,ui,notify,play,delayTask)
-    theme()
+    Settings(api,ui,notify,play,delayTask,{button=button,label=label,tween=tween,box=box,pop=pop,close=closeMenu})
+    ui.repaint(true)
     selector.Visible=false
     table.insert(windows,api)
     if options.Home then api:CreateHomeTab(type(options.Home)=="table" and options.Home or nil) end
