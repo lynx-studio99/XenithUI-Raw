@@ -991,7 +991,7 @@ return function(api,ui,notify,play,delayTask)
         if not ui.state["Interface sounds"] or ui.state.Volume==0 or ui.state["Interaction volume"]==0 then
             return false,"Muted"
         end
-        local cue=play("press")
+        local cue=play("press",true)
         if not cue then return false,"Audio unavailable" end
         return true,cue
     end
@@ -1100,13 +1100,6 @@ return function(make,box,ui)
             s.Size=UDim2.new(1,2*pad,1,2*pad)
             s.BackgroundTransparency=({.966,.94,.90,.86})[i]
         end
-    end
-    function surface.dotGrip(parent,x,y)
-        local grip=box(parent,"Handle",x,y,13,13,nil,nil,5)
-        for i=0,8 do
-            box(grip,"Dot",i%3*5,math.floor(i/3)*5,3,3,"a4bdbf",2)
-        end
-        return grip
     end
     -- Static accent fills follow a theme change even on an inactive page.
     local colors=setmetatable({},{__mode="k"})
@@ -1312,125 +1305,153 @@ end
 return {raster=raster,rects=rects,fold=fold,icons=paths}
 
 end)()
+local __xenithAudio=(function()
+-- Creator Store sound effects. See docs/Audio.md for source credits and overrides.
+-- Columns: asset ID, category, gain before the master, playback rate, retrigger interval.
+local interaction,window,alert="Interaction volume","Window volume","Alert volume"
+local cues={
+    open   ={"97861038165143", window,     .26,1.00,.24},
+    close  ={"110059957735733",window,     .22,1.06,.16},
+    min    ={"74657965144290", window,     .19,1.04,.13},
+    restore={"127877437691780",window,     .21,1.03,.13},
+    press  ={"88442833509532", interaction,.16,1.02,.075},
+    on     ={"84182407625540", interaction,.20,1.00,.09},
+    off    ={"119790303588554",interaction,.18,1.00,.09},
+    tab    ={"76353543802706", interaction,.15,1.00,.10},
+    dropdown={"139800881181209",interaction,.13,.97,.10},
+    select ={"138323438407619",interaction,.16,1.04,.10},
+    bind   ={"77117485112690", interaction,.15,1.08,.13},
+    notice ={"105983221709653",alert,      .21,1.00,.26},
+    success={"77117485112690", alert,      .21,1.00,.26},
+    warning={"87519554692663", alert,      .16,1.08,.32},
+    error  ={"87519554692663", alert,      .22,.96,.32},
+    -- No default slider cue. A developer override plays once at release.
+    slider ={false,            interaction,.12,1.00,.14},
+}
+
+return function(make,Config,service)
+    local soundService=service("SoundService")
+    return function(settings,state,delayTask,cap,tween,stop)
+        local function silent() end
+        if not soundService or settings.DisablePlayback then return silent,silent end
+        local ok,group=pcall(make,"SoundGroup",soundService,{Name="Xenith cues",Volume=state.Volume/100})
+        if not ok then return silent,silent end
+        local overrides=type(settings.Assets)=="table" and settings.Assets or Config.audio
+        local rate=math.clamp(tonumber(settings.Rate) or 1,.5,2)
+        local bank,assets,warned,last={}, {}, {}, {}
+        local active,tail,preload
+        local disposed=false
+        local function report(id)
+            if disposed or warned[id] then return end
+            warned[id]=true
+            warn("[Xenith] Audio unavailable or still loading: "..id..". Check experience permissions.")
+        end
+        for key,spec in pairs(cues) do
+            local custom=overrides[key] or (key=="restore" and overrides.open)
+            if type(custom)~="string" or custom=="" then custom=nil end
+            local id=custom or (spec[1] and "rbxassetid://"..spec[1])
+            if id then
+                local speed=custom and (key=="open" and 1 or rate) or spec[4]*rate
+                local made,sound=pcall(make,"Sound",group,{Name=key,SoundGroup=group,
+                    SoundId=id,PlaybackSpeed=speed,Volume=0,Looped=false})
+                if made then
+                    bank[key]={sound=sound,spec=spec,gain=custom and (key=="open" and .9 or .72) or spec[3],token=0}
+                    table.insert(assets,sound)
+                else report(id) end
+            end
+        end
+        cap.Sound=#assets>0
+        -- Warm the bank without delaying the UI. Each request checks its own
+        -- loaded state as well, including on hosts without ContentProvider.
+        local provider=service("ContentProvider")
+        if provider and cap.Sound then
+            preload=task.defer(function()
+                pcall(function()
+                    provider:PreloadAsync(assets,function(id,status)
+                        if status~=Enum.AssetFetchStatus.Success then report(id) end
+                    end)
+                end)
+            end)
+        end
+        local function silence(voice)
+            if not voice then return end
+            voice.token+=1
+            stop(voice.sound)
+            voice.sound:Stop()
+        end
+        local function gain(voice)
+            return voice.gain*state[voice.spec[2]]/100
+        end
+        local function play(key,preview)
+            if disposed then return end
+            group.Volume=state["Interface sounds"] and state.Volume/100 or 0
+            if group.Volume==0 then
+                silence(active) silence(tail)
+                active=nil tail=nil table.clear(last)
+                return
+            end
+            if not key then
+                if active then active.sound.Volume=gain(active) end
+                if tail and gain(tail)==0 then silence(tail) tail=nil end
+                return
+            end
+            local voice=bank[key]
+            if not voice or gain(voice)==0 then return end
+            local sound=voice.sound
+            local now=os.clock()
+            local bus=voice.spec[2]
+            -- Bound bursts across different events as well as repeated clicks.
+            if now-(last[key] or -math.huge)<voice.spec[5] or
+                (not preview and bus~=window and now-(last[bus] or -math.huge)<(bus==alert and .16 or .035)) then
+                if active==voice and sound.IsPlaying then return sound end
+                return
+            end
+            last[key]=now last[bus]=now
+            silence(tail) tail=nil
+            if active and active~=voice then
+                local old=active
+                if old.sound.IsLoaded and old.sound.IsPlaying then
+                    tail=old
+                    local token=old.token
+                    tween(old.sound,"gain",.032,{Volume=0},Enum.EasingStyle.Quad,function()
+                        if not disposed and old.token==token then old.sound:Stop() end
+                    end)
+                else silence(old) end
+            end
+            silence(voice) active=voice
+            sound.Volume=gain(voice)
+            sound.TimePosition=0
+            local token=voice.token
+            sound:Play()
+            if not sound.IsLoaded then
+                delayTask(bus==window and .24 or .12,function()
+                    if not disposed and token==voice.token and not sound.IsLoaded then
+                        silence(voice) report(sound.SoundId)
+                    end
+                end)
+            end
+            return sound
+        end
+        local function request(key,preview)
+            local success,result=pcall(play,key,preview)
+            if success then return result end
+            if bank[key] then report(bank[key].sound.SoundId) end
+            return nil
+        end
+        return request,function()
+            disposed=true
+            if preload and coroutine.status(preload)=="suspended" then task.cancel(preload) end
+            stop(group)
+            group:Destroy()
+        end
+    end
+end
+
+end)()
 local __xenithControllers=(function()
 return function(make,Config,service)
 local TS=service("TweenService")
-local SS=service("SoundService")
-local function audioController(settings,state,delayTask,cap,tween,stop)
-    local options=type(settings.Assets)=="table" and settings.Assets or Config.audio
-    local speed=math.clamp(tonumber(settings.Rate) or 1,.5,2)
-    local lastKey,lastTime=nil,0
-    local function silent() end
-    if not SS or settings.DisablePlayback then return silent,silent,silent end
-    local ok,group=pcall(make,"SoundGroup",SS,{Name="Xenith cues",Volume=state.Volume/100})
-    if not ok then return silent,silent,silent end
-    local bank={}
-    -- Rate at contact, release rate, hold, decay and gain. The window owns two
-    -- voices at most so a rapid switch can release without cutting the next attack.
-    local cues={
-        press={1.56,1.34,.043,.061,.65}, dropdown={1.35,1.46,.049,.071,.58},
-        on={1.26,1.69,.063,.092,.66}, off={1.26,.96,.062,.087,.63},
-        tab={1.44,1.21,.048,.086,.60}, open={.84,1,.1,.1,.84},
-        min={1.02,.69,.077,.13,.72}, restore={.94,1.32,.076,.132,.71},
-        close={.92,.72,.055,.105,.62}, notice={1.18,1.49,.082,.14,.62},
-        error={.79,.66,.1,.14,.68},success={1.12,1.48,.082,.16,.7},warning={.93,.84,.1,.12,.69},
-        slider={1.31,1.12,.061,.071,.66},select={1.24,1.49,.058,.082,.65},bind={1.32,1.64,.072,.102,.65}
-    }
-    local localId="rbxasset://sounds/volume_slider.ogg"
-    for name,spec in pairs(cues) do
-        local custom=options[name] or (name=="restore" and options.open or nil)
-        if type(custom)~="string" or custom=="" then custom=nil end
-        local made,sound=pcall(make,"Sound",group,{Name=name,SoundGroup=group,
-            SoundId=custom or localId,PlaybackSpeed=(custom and 1 or spec[1])*speed,Volume=spec[5]})
-        if made then bank[name]=sound end
-    end
-    cap.Sound=next(bank)~=nil
-    local function mix(key)
-        if key=="notice" or key=="warning" or key=="success" or key=="error" then return state["Alert volume"]/100 end
-        if key=="open" or key=="restore" or key=="min" or key=="close" then return state["Window volume"]/100 end
-        return state["Interaction volume"]/100
-    end
-    local current,tail,beat=nil,nil,0
-    local generation={}
-    local function silence(sound)
-        if not sound then return end
-        generation[sound]=(generation[sound] or 0)+1
-        stop(sound)
-        sound:Stop()
-    end
-    local function release(sound,duration)
-        local token=generation[sound]
-        tween(sound,"gain",duration,{Volume=0},Enum.EasingStyle.Quad,function()
-            if generation[sound]==token and sound.Parent then sound:Stop() end
-        end)
-    end
-    local function play(key,overrideMute)
-        group.Volume=state.Volume/100
-        if not key or (not overrideMute and not state["Interface sounds"]) or state.Volume==0 then
-            silence(current) silence(tail) current=nil tail=nil lastKey=nil
-            return
-        end
-        local sound,spec=bank[key],cues[key]
-        if not sound or (key==lastKey and os.clock()-lastTime<.038) then return end
-        lastKey,lastTime=key,os.clock()
-        silence(tail) tail=nil
-        if current and current~=sound then
-            tail=current
-            if tail.IsPlaying then release(tail,.034) else silence(tail) end
-        end
-        silence(sound)
-        current=sound
-        local token=generation[sound]
-        local custom=sound.SoundId~=localId
-        sound.Volume=mix(key)*(custom and (key=="open" and .9 or .72) or spec[5])
-        sound.PlaybackSpeed=custom and (key=="open" and 1 or speed) or spec[1]*speed
-        sound.TimePosition=0
-        if key=="open" then beat=0 end
-        sound:Play()
-        if not sound.IsLoaded then
-            delayTask(.15,function()
-                if generation[sound]==token and not sound.IsLoaded then silence(sound) end
-            end)
-        end
-        if key~="open" and not custom then
-            tween(sound,"pitch",spec[3]+spec[4]*.55,{PlaybackSpeed=spec[2]*speed},Enum.EasingStyle.Sine)
-            delayTask(spec[3],function()
-                if current==sound and generation[sound]==token then release(sound,spec[4]) end
-            end)
-        end
-    end
-    -- One source, no delayed cue queue. Custom masters carry their own envelope.
-    local function score(t)
-        local sound=bank.open
-        if not sound or sound~=current then return end
-        if t==nil or (t>.055 and not sound.IsLoaded) then
-            sound:Stop()
-            current=nil
-        elseif sound.SoundId==localId then
-            -- Re-articulate the installed sample at the fold and landing. Its tail is silent.
-            local nextBeat=if t>=.565 then 2 elseif t>=.124 then 1 else 0
-            local age=t-(if nextBeat==2 then .565 elseif nextBeat==1 then .124 else 0)
-            local pitch=if nextBeat==1 then 1.08+.26*math.min(1,age/.24) elseif nextBeat==2 then 1.27 else .84
-            local gain=if nextBeat==1 then .45 elseif nextBeat==2 then .32 else .84
-            sound.PlaybackSpeed=pitch*speed
-            sound.Volume=mix("open")*gain*math.exp(-age*(nextBeat==1 and 3 or 8))
-            if beat~=nextBeat then
-                beat=nextBeat
-                if age<.09 then
-                    sound.TimePosition=if beat==1 then .026 else .006
-                    if not sound.IsPlaying then sound:Play() end
-                end
-            end
-        end
-    end
-    return function(key,override)
-        local success=pcall(play,key,override)
-        if not success then cap.Sound=false return nil end
-        if key and current==bank[key] then return current end
-    end,function() group:Destroy() end,function(t)
-        if not pcall(score,t) then cap.Sound=false end
-    end
-end
+local audioController=__xenithAudio(make,Config,service)
 
 -- Closed-form damped response. Carry velocity when reversing direction.
 local function stepSpring(x,v,target,dt,omega)
@@ -1519,6 +1540,58 @@ return audioController,motionController,stepSpring,openingPose
 end
 
 end)()
+local __xenithCursor=(function()
+-- One pointer owner per library, even if several windows are open.
+-- Preserve gameplay's cursor policy until the last visible window gives it back.
+return function(input,run)
+    local owners={}
+    local saved,connection,bound
+    local name="Xenith.Cursor."..tostring(owners)
+    local function enforce()
+        if not saved then return end
+        -- Do not touch CameraType, the camera transform, zoom or Shift Lock state.
+        -- Suppress relative camera deltas only. Absolute pointer positions still work.
+        if input.MouseDeltaSensitivity~=0 then input.MouseDeltaSensitivity=0 end
+        if input.MouseBehavior~=Enum.MouseBehavior.Default then input.MouseBehavior=Enum.MouseBehavior.Default end
+        if not input.MouseIconEnabled then input.MouseIconEnabled=true end
+    end
+    local function acquire()
+        saved={behavior=input.MouseBehavior,icon=input.MouseIconEnabled,delta=input.MouseDeltaSensitivity}
+        enforce()
+        bound=run and pcall(function()
+            run:BindToRenderStep(name,Enum.RenderPriority.Camera.Value+1,enforce)
+        end)
+        if not bound and run and run.RenderStepped then
+            connection=run.RenderStepped:Connect(enforce)
+        end
+    end
+    local function release()
+        local previous=saved
+        saved=nil
+        if bound then run:UnbindFromRenderStep(name) bound=nil end
+        if connection then connection:Disconnect() connection=nil end
+        if previous then
+            input.MouseDeltaSensitivity=previous.delta
+            input.MouseBehavior=previous.behavior
+            input.MouseIconEnabled=previous.icon
+        end
+    end
+    return function(button,requested)
+        local enable=requested and input and input.MouseEnabled
+        if enable then
+            if owners[button] then return end
+            if not next(owners) then acquire() end
+            owners[button]=true
+            button.Modal=true
+        elseif owners[button] then
+            owners[button]=nil
+            button.Modal=false
+            if not next(owners) then release() end
+        end
+    end
+end
+
+end)()
 -- Xenith [v1.0] | client ModuleScript
 --[[
 ISC License
@@ -1567,6 +1640,7 @@ end
 local Players=service("Players")
 local Run=service("RunService")
 local Input=service("UserInputService")
+local setCursor=__xenithCursor(Input,Run)
 local xy, vec, rgb = UDim2.fromOffset, Vector2.new, Color3.fromHex
 local white = rgb("ffffff")
 local Xenith = {Config=Config, Version="[v1.0]"}
@@ -1665,7 +1739,7 @@ function Xenith:CreateWindow(options)
     api.Changed=signal.Event
     if options.onChanged then signal.Event:Connect(function(...) ui.invoke("onChanged",options.onChanged,...) end) end
     local tween,stop,cancelTween=motionController(state,delayTask,cap)
-    local play,releaseAudio,score=audioController(audio,state,delayTask,cap,tween,stop)
+    local play,releaseAudio=audioController(audio,state,delayTask,cap,tween,stop)
     local sheet,content
     local asset=options.Atlas or Config.atlas
     if asset=="" and not disabled.Images then
@@ -1737,7 +1811,8 @@ function Xenith:CreateWindow(options)
     local win,dockPos,refresh,gesture
     local autoCenter=ui.win==nil
     local autoDock=ui.dock==nil
-    local dockHalf=vec(72,23)
+    local dockSize=vec(100,44)
+    local dockHalf=dockSize/2
     local dockFit=1
     local function clampPoint(pos,half)
         local size=gui.AbsoluteSize
@@ -1751,8 +1826,8 @@ function Xenith:CreateWindow(options)
         gesture=nil
         scale.Scale=math.min(state["Interface scale"]/100,(size.X-16)/920,(size.Y-16)/568)
         win=clampPoint(autoCenter and size/2 or win or ui.win,vec(460,284)*scale.Scale)
-        dockFit=math.min(1,(size.X-16)/144,(size.Y-16)/46)
-        dockHalf=vec(72,23)*dockFit
+        dockFit=math.min(1,(size.X-16)/dockSize.X,(size.Y-16)/dockSize.Y)
+        dockHalf=dockSize*(dockFit/2)
         dockPos=clampPoint(autoDock and size-dockHalf-vec(20,20) or dockPos or ui.dock,dockHalf)
         stage.Position=xy(win.X,win.Y)
         if refresh then refresh() end
@@ -1978,10 +2053,11 @@ function Xenith:CreateWindow(options)
         if (key=="Animate wave" or key=="Reduce motion") and ui.sync then ui.sync() end
         if key=="Recent actions" and not v then table.clear(ui.recent) end
         if key=="Notifications" and not v then clearAlerts() end
-        if key=="Interface sounds" and not v and not quiet then
-            play("off",true)
-        elseif not quiet then play(if typeof(v)=="boolean" then (v and "on" or "off") else "press")
-        elseif key=="Interface sounds" or key=="Volume" then play(nil) end
+        local mixChanged=key=="Volume" or key=="Window volume" or key=="Alert volume" or key=="Interaction volume"
+        if mixChanged or key=="Interface sounds" then play(nil) end
+        if not quiet and not mixChanged then
+            play(if typeof(v)=="boolean" then (v and "on" or "off") else "press")
+        end
         local function emit()
             if not alive or not callbacks[key] then return end
             local handlers=table.clone(callbacks[key])
@@ -2902,38 +2978,28 @@ function Xenith:CreateWindow(options)
     end
 
 
-    -- The dock's grip, logo and restore affordance share one drag target.
-    local dock=box(gui,"Dock",0,0,144,46,nil,nil,95,"TextButton")
+    -- The full capsule is the hit target. Its palette is independent of the window theme.
+    local dock=box(gui,"Dock",0,0,dockSize.X,dockSize.Y,nil,22,95,"TextButton")
     dock.Text="" dock.AutoButtonColor=false dock.AnchorPoint=vec(.5,.5)
     local dockScale=make("UIScale",dock,{Scale=dockFit})
-    local function wing(name,x,y,w,h,color,z)
-        local o=box(dock,name,x,y,w,h,color,15,z)
-        local g=skin.light(o,"ffffff","a2b4bd",27)
-        g.Transparency=NumberSequence.new({
-            NumberSequenceKeypoint.new(0,1),NumberSequenceKeypoint.new(.128,1),
-            NumberSequenceKeypoint.new(.135,0),NumberSequenceKeypoint.new(.865,0),
-            NumberSequenceKeypoint.new(.872,1),NumberSequenceKeypoint.new(1,1)})
-        return o
+    local cast=box(dock,"Shadow",1,3,98,44,"030305",22,1)
+    local shade=box(dock,"Penumbra",-2,2,104,46,"030305",23,1)
+    local face=box(dock,"Face",0,0,100,44,"222226",22,2)
+    skin.light(face,"ffffff","56565c")
+    local dockIcon=icon(dock,"logo",0,0,48,48)
+    dockIcon.AnchorPoint=vec(.5,.5)
+    dockIcon.Position=UDim2.fromScale(.5,.5)
+    dockIcon.ZIndex=3
+    local overDock=false
+    local function respond(size,lift,duration)
+        if state["Reduce motion"] then size=1 duration=0 end
+        tween(dockScale,"touch",duration,{Scale=dockFit*size},Enum.EasingStyle.Quint)
+        tween(face,"light",duration,{BackgroundColor3=rgb(lift<0 and "1b1b1e" or lift>0 and "2b2b30" or "222226")})
+        tween(cast,"depth",duration,{BackgroundTransparency=.77-lift,Position=xy(1,3+math.round(lift*10))})
+        tween(shade,"depth",duration,{BackgroundTransparency=.91-lift*.35})
     end
-    local cast=wing("Shadow",0,4,144,46,"051519",1)
-    local rim=wing("Rim",0,0,144,46,"aac8ca",2)
-    local face=wing("Face",2,1,140,44,"20383b",3)
-    local dockIcon=icon(dock,"logo",48,-1,48,48)
-    dockIcon.ZIndex=6
-    local grip=skin.dotGrip(dock,29,17)
-    local seam=box(dock,"Divider",97,14,1,18,"9bb7b9",1,5)
-    local arrow=icon(dock,"chevron-down",104,14,17,17,"daefec")
-    arrow.ZIndex=6 arrow.Rotation=180
-    if not arrow.Visible then
-        arrow=label(dock,"↑",104,11,17,22,16,"daefec",bold,center)
-        arrow.ZIndex=6
-    end
-    local restoreLabel=label(dock,"Restore",65,0,60,46,13,"e6fffb",medium,center)
-    restoreLabel.TextTransparency=1 restoreLabel.ZIndex=7
     function ui.finish()
-        face.BackgroundColor3=rgb(Config.themes[state.Theme][2])
-        face.BackgroundTransparency=ui.alpha("dock")
-        rim.BackgroundColor3=ui.accent()
+        face.BackgroundTransparency=math.min(.06,ui.alpha("dock"))
     end
     local function captureDockPosition()
         -- Read the rendered center only when a snap is interrupted. UDim offsets
@@ -2942,22 +3008,9 @@ function Xenith:CreateWindow(options)
             dockPos=vec(dock.Position.X.Offset,dock.Position.Y.Offset)
         end
     end
-    local overDock=false
-    local function respond(scaleTo,lift,seconds)
-        if state["Reduce motion"] then scaleTo=1 end
-        local hover=overDock and lift>0 and not gesture
-        tween(dockScale,"touch",seconds,{Scale=dockFit*scaleTo},Enum.EasingStyle.Quint)
-        tween(rim,"edge",seconds,{BackgroundTransparency=.57-lift})
-        tween(cast,"depth",seconds,{BackgroundTransparency=.69-lift})
-        tween(dockIcon,"shift",seconds,{Position=xy(hover and 19 or 48,-1)})
-        tween(restoreLabel,"show",seconds,{TextTransparency=hover and 0 or 1})
-        grip.Visible=not hover
-        arrow.Visible=not hover
-        seam.Visible=not hover
-    end
     dock.MouseEnter:Connect(function()
         overDock=true
-        if mode=="mini" and not gesture then respond(1.04,.14,.16) end
+        if mode=="mini" and not gesture then respond(1.035,.07,.16) end
     end)
     dock.MouseLeave:Connect(function()
         overDock=false
@@ -2967,31 +3020,47 @@ function Xenith:CreateWindow(options)
     flight.ZIndex=100 flight.AnchorPoint=vec(.5,.5) flight.Visible=false
     local compression=make("UIScale",mask,{Scale=1})
     local amount,velocity,goal=0,0,0
+    local launchScale=1
     local spring
+    local function syncCursor()
+        if not UIS then return end
+        local shown=alive and gui.Parent~=nil and gui.Enabled and stage.Visible and mask.Visible and goal==0
+            and (mode=="open" or mode=="opening" or mode=="moving")
+        setCursor(profile,shown)
+    end
+    if UIS then
+        listen(gui:GetPropertyChangedSignal("Parent"),syncCursor)
+        listen(gui:GetPropertyChangedSignal("Enabled"),syncCursor)
+        listen(stage:GetPropertyChangedSignal("Visible"),syncCursor)
+        listen(mask:GetPropertyChangedSignal("Visible"),syncCursor)
+        listen(UIS:GetPropertyChangedSignal("MouseEnabled"),syncCursor)
+    end
     local function disconnectSpring()
         if spring then spring:Disconnect() spring=nil end
-        score(nil)
     end
     local function draw()
         local t=math.clamp(amount,0,1)
         local path=win:Lerp(dockPos,t)
         local s=scale.Scale
         mask.Position=xy(460+(path.X-win.X)/s,284+(path.Y-win.Y)/s)
-        compression.Scale=1-.89*t
+        local targetScale=math.min(1,dockSize.X*dockFit/(920*s),dockSize.Y*dockFit/(568*s))
+        compression.Scale=1+(targetScale-1)*t
         shadow.Visible=t<.12
         shadow.GroupTransparency=math.min(1,t/.12)
-        mask.GroupTransparency=math.clamp((t-.18)/.66,0,1)
+        mask.GroupTransparency=math.clamp((t-.32)/.57,0,1)
+        -- Clear the wordmark before the logo separates in either direction.
+        titleLabel.TextTransparency=math.clamp((t-.30)/.15,0,1)
+        versionLabel.TextTransparency=titleLabel.TextTransparency
         dock.Position=xy(dockPos.X,dockPos.Y)
         dock.Visible=t>.72
         dock.Active=mode=="mini" dock.Interactable=dock.Active
-        local fade=math.clamp((1-t)/.28,0,1)
-        face.BackgroundTransparency=fade+(1-fade)*ui.alpha("dock")
-        rim.BackgroundTransparency=.57+.43*fade
-        cast.BackgroundTransparency=.69+.31*fade
         dockIcon.Visible=mode=="mini"
-        grip.Visible=dockIcon.Visible arrow.Visible=dockIcon.Visible seam.Visible=dockIcon.Visible
-        seam.BackgroundTransparency=.57
         if mode=="moving" then
+            local fade=math.clamp((1-t)/.28,0,1)
+            dockScale.Scale=dockFit*(1-.14*fade+(launchScale-1)*(1-fade))
+            face.BackgroundTransparency=fade+(1-fade)*math.min(.06,ui.alpha("dock"))
+            cast.BackgroundTransparency=.77+.23*fade
+            shade.BackgroundTransparency=.91+.09*fade
             -- Stay registered to the shrinking header until the pane fades.
             -- Then the same mark lifts away and lands at the dock's center.
             local lift=math.clamp((t-.40)/.56,0,1)
@@ -2999,14 +3068,14 @@ function Xenith:CreateWindow(options)
             local headerScale=s*compression.Scale
             local from=path+vec(-417,-251)*headerScale
             local pos=from:Lerp(dockPos,lift)-vec(0,math.min(18,dockPos.Y*.3)*math.sin(math.pi*lift))
-            local mark=62*headerScale*(1-lift)+48*dockFit*lift
+            local mark=62*headerScale*(1-lift)+48*dockScale.Scale*lift
             flight.Size=xy(mark,mark)
             flight.Position=xy(pos.X,pos.Y)
         end
     end
     refresh=function()
         stop(dock) dockScale.Scale=dockFit closeMenu()
-        dockIcon.Position=xy(48,-1) restoreLabel.TextTransparency=1
+        overDock=false respond(1,0,0) ui.finish()
         if mode~="opening" and mode~="closing" then draw() end
     end
     dock.Visible=false
@@ -3020,7 +3089,8 @@ function Xenith:CreateWindow(options)
         mask.Visible=goal==0 mask.Interactable=goal==0
         brand.Visible=true flight.Visible=false
         dockScale.Scale=dockFit
-        draw() ui.sync()
+        respond(1,0,0) ui.finish()
+        draw() ui.sync() syncCursor()
         if goal==0 then pump() end
     end
     transition=function(target)
@@ -3031,11 +3101,14 @@ function Xenith:CreateWindow(options)
         epoch+=1 gesture=nil drag=nil closeMenu()
         ui.pauseBanners()
         mask.Interactable=false
-        if mode=="mini" then captureDockPosition() end
+        if mode=="mini" then
+            captureDockPosition() launchScale=dockScale.Scale/dockFit
+        elseif mode~="moving" then launchScale=1 end
         stop(dock) disconnectSpring()
         shadow.Visible=false overDock=false
         nav.Position=xy(0,restY) head.Position=xy(0,0)
-        dockIcon.Position=xy(48,-1) restoreLabel.TextTransparency=1
+        face.BackgroundColor3=rgb("222226") cast.Position=xy(1,3)
+        if target=="closed" or nextGoal==1 then setCursor(profile,false) end
         if target=="closed" then
             mode="closing" clearAlerts() play("close")
             flight.Visible=false
@@ -3047,9 +3120,10 @@ function Xenith:CreateWindow(options)
         end
         goal=nextGoal
         if target=="open" and amount==0 then
-            mode="opening" mask.Visible=true brand.Visible=true
-            if not frameSignal or animation.Opening=="None" or state["Reduce motion"] then settle() return end
+            titleLabel.TextTransparency=0 versionLabel.TextTransparency=0
+            mode="opening" mask.Visible=true brand.Visible=true syncCursor()
             play("open")
+            if not frameSignal or animation.Opening=="None" or state["Reduce motion"] then settle() return end
             local began=os.clock()
             local function sample()
                 local t=os.clock()-began
@@ -3062,7 +3136,6 @@ function Xenith:CreateWindow(options)
                 compression.Scale=zoom
                 mask.Position=xy(460,284+y)
                 mask.GroupTransparency=1-opacity
-                score(t)
             end
             sample()
             spring=frameSignal:Connect(sample)
@@ -3071,7 +3144,7 @@ function Xenith:CreateWindow(options)
         if goal==1 then clearAlerts() end
         play(goal==1 and "min" or "restore")
         if state["Reduce motion"] or not frameSignal then settle() return end
-        mode="moving" mask.Visible=true
+        mode="moving" mask.Visible=true syncCursor()
         brand.Visible=false flight.Visible=true
         draw()
         spring=frameSignal:Connect(function(dt)
@@ -3111,7 +3184,7 @@ function Xenith:CreateWindow(options)
         if not g or (i~=g.input and not (g.input.UserInputType==mouse and i.UserInputType==Enum.UserInputType.MouseMovement)) then return end
         local delta=point(i)-g.from
         if not g.moved and delta.Magnitude<(g.dock and 6 or 2) then return end
-        if not g.moved and g.dock then respond(1.035,.18,.14) end
+        if not g.moved and g.dock and options.DraggableDock~=false then respond(1.055,.14,.14) end
         g.moved=true
         if g.dock then
             if options.DraggableDock~=false then autoDock=false dockPos=clampPoint(g.origin+delta,dockHalf) draw() end
@@ -3131,7 +3204,7 @@ function Xenith:CreateWindow(options)
             if mode=="mini" then transition("restore") end
             return
         end
-        respond(overDock and 1.04 or 1,overDock and .14 or 0,.19)
+        respond(overDock and 1.035 or 1,overDock and .07 or 0,.2)
         if state["Dock snapping"] and options.DraggableDock~=false then
             local size=gui.AbsoluteSize
             local function edge(x,w,pad)
@@ -3202,6 +3275,7 @@ function Xenith:CreateWindow(options)
         ui.pauseBanners()
         mode="destroyed"
         alive=false ui.closed=true epoch+=1
+        setCursor(profile,false)
         for _,item in ipairs(ui.tabs) do
             for _,r in ipairs(item.rows) do if r.release then r.release() end end
         end
